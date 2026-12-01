@@ -267,6 +267,26 @@ const campaignSchema = new mongoose.Schema({
         trim: true,
         default: ''
     },
+    configuredPageId: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    configuredInstagramActorId: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    adSetName: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    adName: {
+        type: String,
+        trim: true,
+        default: ''
+    },
     metaCampaignId: {
         type: String,
         sparse: true,

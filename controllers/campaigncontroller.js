@@ -116,6 +116,111 @@ const normalizeMetaStage = (stage) => {
 const META_CAMPAIGN_OBJECTIVES = new Set(['awareness', 'traffic', 'engagement', 'leads', 'sales', 'catalog']);
 const META_CAMPAIGN_LOCAL_STATUSES = new Set(['draft', 'active', 'paused', 'ended', 'archived']);
 
+const normalizeDraftAdAccountId = (value) => {
+    const raw = String(value || '').trim();
+    if (!raw) return '';
+    const numericId = raw.replace(/^(?:act_)+/i, '');
+    return numericId ? `act_${numericId}` : '';
+};
+
+const normalizeDraftObjective = (value) => {
+    const normalized = String(value || '').trim().toUpperCase();
+    const mapping = {
+        OUTCOME_AWARENESS: 'awareness',
+        OUTCOME_TRAFFIC: 'traffic',
+        OUTCOME_ENGAGEMENT: 'engagement',
+        OUTCOME_LEADS: 'leads',
+        OUTCOME_SALES: 'sales',
+        AWARENESS: 'awareness',
+        TRAFFIC: 'traffic',
+        ENGAGEMENT: 'engagement',
+        LEADS: 'leads',
+        SALES: 'sales',
+        CATALOG: 'catalog'
+    };
+    return mapping[normalized] || 'leads';
+};
+
+const resolveDraftAdAccount = async ({ userId, requestedAdAccountId }) => {
+    const requested = normalizeDraftAdAccountId(requestedAdAccountId);
+    const setup = await metaAdsService.getSetupBundle({ userId });
+    const selected = normalizeDraftAdAccountId(setup?.selectedAdAccountId || setup?.adAccountId);
+
+    if (requested && selected && requested !== selected) {
+        const error = new Error('The selected Meta ad account changed. Refresh Meta setup and choose the current account before saving this draft.');
+        error.status = 409;
+        error.details = { requestedAdAccountId: requested, selectedAdAccountId: selected };
+        throw error;
+    }
+
+    const resolved = requested || selected;
+    if (!resolved) {
+        const error = new Error('Select a Meta ad account before saving a campaign draft.');
+        error.status = 400;
+        throw error;
+    }
+
+    console.info('[Meta campaign draft account]', JSON.stringify({
+        userId: String(userId || ''),
+        requestedAdAccountId: requested,
+        selectedAdAccountId: selected,
+        resolvedAdAccountId: resolved
+    }));
+
+    return resolved;
+};
+
+const ensureDraftOwnership = async (req, res, draftId) => {
+    const draft = await Campaign.findById(draftId);
+    if (!ensureCampaignOwnership(draft, req, res, 'Not authorized to edit this campaign draft')) return null;
+    return draft;
+};
+
+const buildDraftFields = (req, payload = {}, existing = null) => {
+    const name = String(payload.campaignName || payload.name || existing?.name || '').trim();
+    const targeting = payload.targeting?.countries
+        ? payload.targeting.countries.filter(Boolean).join(', ')
+        : String(payload.targeting || existing?.targeting || '').trim();
+    const startTime = payload.startTime || payload.startDate || existing?.startDate || new Date();
+    const startDate = new Date(startTime);
+
+    return {
+        name,
+        platform: String(payload.platform || existing?.platform || 'both').trim().toLowerCase(),
+        objective: normalizeDraftObjective(payload.objective || existing?.objective),
+        status: 'draft',
+        lifecycleStatus: 'draft',
+        reviewStatus: 'not_submitted',
+        deliveryStatus: 'not_published',
+        startDate: Number.isNaN(startDate.getTime()) ? new Date() : startDate,
+        endDate: payload.endTime ? new Date(payload.endTime) : (existing?.endDate || null),
+        targeting,
+        ageMin: Number(payload.ageMin || existing?.ageMin || 18),
+        ageMax: Number(payload.ageMax || existing?.ageMax || 65),
+        gender: Array.isArray(payload.genders)
+            ? (payload.genders[0] === '1' ? 'male' : payload.genders[0] === '2' ? 'female' : 'all')
+            : String(payload.gender || existing?.gender || 'all').toLowerCase(),
+        dailyBudget: Number(payload.dailyBudget || existing?.dailyBudget || 0) || undefined,
+        lifetimeBudget: Number(payload.lifetimeBudget || existing?.lifetimeBudget || 0) || undefined,
+        primaryText: String(payload.primaryText || existing?.primaryText || '').trim(),
+        headline: String(payload.headline || existing?.headline || '').trim(),
+        description: String(payload.description || existing?.description || '').trim(),
+        destinationUrl: String(payload.destinationUrl || existing?.destinationUrl || '').trim(),
+        callToAction: String(payload.callToAction || existing?.callToAction || 'LEARN_MORE').trim(),
+        optimizationGoal: String(payload.optimizationGoal || existing?.optimizationGoal || 'LINK_CLICKS').trim(),
+        bidStrategy: String(payload.bidStrategy || existing?.bidStrategy || 'LOWEST_COST_WITHOUT_CAP').trim(),
+        configuredPageId: String(payload.pageId || payload.configuredPageId || existing?.configuredPageId || '').trim(),
+        configuredInstagramActorId: String(payload.instagramActorId || payload.configuredInstagramActorId || existing?.configuredInstagramActorId || '').trim(),
+        adSetName: String(payload.adSetName || existing?.adSetName || '').trim(),
+        adName: String(payload.adName || existing?.adName || '').trim(),
+        audience: payload.audience || existing?.audience,
+        deliveryPolicy: payload.deliveryPolicy || existing?.deliveryPolicy,
+        retryPolicy: payload.retryPolicy || existing?.retryPolicy,
+        compliancePolicy: payload.compliancePolicy || existing?.compliancePolicy,
+        updatedBy: req.user.id
+    };
+};
+
 const normalizeCampaignCreatePayload = (payload = {}) => {
     const normalized = { ...(payload || {}) };
     normalized.name = String(normalized.name || '').trim();
@@ -611,6 +716,89 @@ const getUploadedCreativeFiles = (req = {}) => {
         imageFile: imageFromFields || (legacySingleFile && !legacyIsVideo ? legacySingleFile : null),
         videoFile: videoFromFields || (legacySingleFile && legacyIsVideo ? legacySingleFile : null)
     };
+};
+
+const parseDraftPayload = (req) => {
+    if (typeof req.body?.payload !== 'string') return req.body || {};
+    try {
+        return JSON.parse(req.body.payload || '{}');
+    } catch (_error) {
+        const error = new Error('Invalid campaign draft payload.');
+        error.status = 400;
+        throw error;
+    }
+};
+
+// The wizard saves a local Campaign at each step. Meta is only called by
+// publishCampaign, so an incomplete wizard can never create remote objects.
+exports.createCampaignDraft = async (req, res) => {
+    try {
+        const payload = parseDraftPayload(req);
+        const adAccountId = await resolveDraftAdAccount({
+            userId: req.user.id,
+            requestedAdAccountId: payload.adAccountId
+        });
+        const fields = buildDraftFields(req, payload);
+        if (!fields.name) return res.status(400).json({ success: false, message: 'Campaign name is required.' });
+
+        const campaign = await Campaign.create({
+            ...fields,
+            companyId: req.companyId,
+            createdBy: req.user.id,
+            adAccountId,
+            targetingSnapshot: buildCampaignTargetingSnapshot(fields)
+        });
+        console.info('[Meta campaign draft saved]', JSON.stringify({ campaignId: String(campaign._id), adAccountId }));
+        return res.status(201).json({ success: true, draftId: String(campaign._id), data: serializeCampaignRecord(campaign) });
+    } catch (error) {
+        console.error('[Meta campaign draft create failed]', error);
+        return res.status(error.status || 500).json({ success: false, message: error.message || 'Unable to save campaign draft.', details: error.details || null });
+    }
+};
+
+exports.updateCampaignDraftStep = async (req, res) => {
+    try {
+        const campaign = await Campaign.findById(req.params.id);
+        if (!ensureCampaignOwnership(campaign, req, res, 'Not authorized to edit this campaign draft')) return;
+        const payload = parseDraftPayload(req);
+        const step = String(req.params.step || '').toLowerCase();
+
+        if (step === 'campaign') {
+            const adAccountId = await resolveDraftAdAccount({ userId: req.user.id, requestedAdAccountId: payload.adAccountId || campaign.adAccountId });
+            Object.assign(campaign, buildDraftFields(req, payload, campaign), { adAccountId });
+        } else if (step === 'adset') {
+            Object.assign(campaign, buildDraftFields(req, payload, campaign));
+            campaign.targetingSnapshot = buildCampaignTargetingSnapshot(campaign);
+        } else if (step === 'ad') {
+            const { imageFile, videoFile } = getUploadedCreativeFiles(req);
+            const file = imageFile || videoFile;
+            Object.assign(campaign, buildDraftFields(req, payload, campaign));
+            if (file?.buffer) {
+                const isVideo = String(file.mimetype || '').toLowerCase().startsWith('video/');
+                const uploadedUrl = await uploadCampaignCreative(file, {
+                    companyContext: resolveCompanyStorageContext(req),
+                    resourceType: isVideo ? 'video' : 'image'
+                });
+                campaign.mediaType = isVideo ? 'video' : 'image';
+                campaign.imageUrl = isVideo ? '' : uploadedUrl;
+                campaign.videoUrl = isVideo ? uploadedUrl : '';
+            } else if (payload.mediaUrl) {
+                campaign.mediaType = 'image';
+                campaign.imageUrl = String(payload.mediaUrl).trim();
+                campaign.videoUrl = '';
+            }
+            campaign.targetingSnapshot = buildCampaignTargetingSnapshot(campaign);
+        } else {
+            return res.status(400).json({ success: false, message: 'Unsupported campaign draft step.' });
+        }
+
+        await campaign.save();
+        console.info('[Meta campaign draft step saved]', JSON.stringify({ campaignId: String(campaign._id), step, adAccountId: campaign.adAccountId }));
+        return res.json({ success: true, draftId: String(campaign._id), data: serializeCampaignRecord(campaign) });
+    } catch (error) {
+        console.error('[Meta campaign draft step failed]', error);
+        return res.status(error.status || 500).json({ success: false, message: error.message || 'Unable to save campaign draft step.', details: error.details || null });
+    }
 };
 
 // @desc    Get all campaigns
@@ -1717,6 +1905,18 @@ exports.publishCampaign = async (req, res) => {
         ).trim();
 
         const metaSetup = await metaAdsService.getSetupBundle({ userId: req.user.id });
+        const selectedAdAccountId = normalizeDraftAdAccountId(metaSetup?.selectedAdAccountId || metaSetup?.adAccountId);
+        const savedAdAccountId = normalizeDraftAdAccountId(campaign.adAccountId);
+        if (!savedAdAccountId && selectedAdAccountId) {
+            campaign.adAccountId = selectedAdAccountId;
+            await campaign.save();
+        }
+        console.info('[Meta campaign publish account]', JSON.stringify({
+            campaignId: String(campaign._id),
+            adAccountId: savedAdAccountId || selectedAdAccountId,
+            selectedAdAccountId,
+            source: savedAdAccountId ? 'campaign' : 'current-selection'
+        }));
         if (!metaSetup?.pageId || !metaSetup?.pageAccessReady) {
             campaign.lifecycleStatus = 'draft';
             campaign.deliveryStatus = 'not_published';
@@ -1767,6 +1967,10 @@ exports.publishCampaign = async (req, res) => {
                     userId: req.user.id,
                     accessToken: requestMetaAccessToken,
                     adAccountId: campaign.adAccountId,
+                    configuredPageId: campaign.configuredPageId || metaSetup.selectedPageId || metaSetup.pageId,
+                    configuredInstagramActorId: campaign.configuredInstagramActorId,
+                    adSetName: campaign.adSetName,
+                    adName: campaign.adName,
                     resumePartialData: partialData,
                     onCampaignCreated: async (metaCampaignId) => {
                         campaign.metaCampaignId = metaCampaignId;

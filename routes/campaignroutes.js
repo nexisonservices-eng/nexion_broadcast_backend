@@ -309,6 +309,11 @@ router.post(
     campaignController.createCampaign
 );
 
+// Meta Ads Manager wizard draft endpoints. These persist the canonical
+// Campaign document; Meta objects are created only by /:id/publish.
+router.post('/drafts', campaignController.createCampaignDraft);
+router.patch('/drafts/:id/:step', upload.single('creativeFile'), handleCreativeUploadError, campaignController.updateCampaignDraftStep);
+
 // ==================== SINGLE CAMPAIGN ROUTES ====================
 
 /**

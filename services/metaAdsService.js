@@ -3755,6 +3755,9 @@ const createMetaAdStackFromCrud = async ({
   accessToken,
   adAccountId,
   configuredPageId,
+  configuredInstagramActorId,
+  adSetName,
+  adName,
   campaignName,
   objective,
   dailyBudget,
@@ -4006,7 +4009,7 @@ const createMetaAdStackFromCrud = async ({
   });
 
   const adSetPayload = {
-    name: `${String(campaignName || 'Campaign').trim()} - Ad Set`,
+    name: String(adSetName || `${String(campaignName || 'Campaign').trim()} - Ad Set`).trim(),
     campaign_id: partialData.metaCampaignId,
     ...(resolvedLifetimeBudget > 0 ? { lifetime_budget: Math.max(1, Math.round(resolvedLifetimeBudget * 100)) } : { daily_budget: Math.max(1, Math.round(resolvedDailyBudget * 100)) }),
     billing_event: 'IMPRESSIONS',
@@ -4101,7 +4104,7 @@ const createMetaAdStackFromCrud = async ({
       creativeUpload,
       configuredPageId: resolvedPageId,
       pageAccessToken: resolvedPageAccessToken || resolvedAccessToken,
-      instagramActorId: undefined,
+      instagramActorId: configuredInstagramActorId || undefined,
       destinationUrl:
         normalizedObjective === 'awareness'
           ? `https://www.facebook.com/${resolvedPageId}`
@@ -4144,7 +4147,7 @@ const createMetaAdStackFromCrud = async ({
   partialData.metaCreativeId = String(createdCreative.id || '').trim();
 
   const adPayload = {
-    name: `${String(campaignName || 'Campaign').trim()} - Ad`,
+    name: String(adName || `${String(campaignName || 'Campaign').trim()} - Ad`).trim(),
     adset_id: partialData.metaAdSetId,
     creative: { creative_id: partialData.metaCreativeId },
     status: normalizedStatus
