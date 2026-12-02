@@ -377,6 +377,18 @@ const campaignSchema = new mongoose.Schema({
         type: String,
         trim: true
     },
+    publisherPlatforms: {
+        type: [String],
+        default: undefined
+    },
+    facebookPositions: {
+        type: [String],
+        default: undefined
+    },
+    instagramPositions: {
+        type: [String],
+        default: undefined
+    },
     primaryText: {
         type: String,
         trim: true,

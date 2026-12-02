@@ -201,6 +201,18 @@ const buildDraftFields = (req, payload = {}, existing = null) => {
         throw error;
     }
 
+    const placementSource = payload.placement && typeof payload.placement === 'object'
+        ? payload.placement
+        : payload;
+    const placementFields = {};
+    for (const field of ['publisherPlatforms', 'facebookPositions', 'instagramPositions']) {
+        if (!Object.prototype.hasOwnProperty.call(placementSource, field)) continue;
+        const value = placementSource[field];
+        placementFields[field] = Array.isArray(value)
+            ? value.map((item) => String(item || '').trim()).filter(Boolean)
+            : String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
+    }
+
     return {
         name,
         platform: String(payload.platform || existing?.platform || 'both').trim().toLowerCase(),
@@ -234,6 +246,7 @@ const buildDraftFields = (req, payload = {}, existing = null) => {
         deliveryPolicy: payload.deliveryPolicy || existing?.deliveryPolicy,
         retryPolicy: payload.retryPolicy || existing?.retryPolicy,
         compliancePolicy: payload.compliancePolicy || existing?.compliancePolicy,
+        ...placementFields,
         updatedBy: req.user.id
     };
 };
@@ -574,6 +587,11 @@ const continueCampaignMetaCreation = async ({
             gender: normalizedPayload.gender,
             interests: normalizedPayload.interests,
             behaviors: normalizedPayload.behaviors,
+            placement: {
+                publisherPlatforms: normalizedPayload.publisherPlatforms,
+                facebookPositions: normalizedPayload.facebookPositions,
+                instagramPositions: normalizedPayload.instagramPositions
+            },
             onTargetingResolved: async (targetingSnapshot) => {
                 const selectedTargeting = normalizedPayload.targetingSnapshot;
                 const saved = await Campaign.findByIdAndUpdate(campaignId, {

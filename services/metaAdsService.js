@@ -1383,30 +1383,42 @@ const buildTargeting = (targeting = {}) => {
   return result;
 };
 
+const SUPPORTED_PUBLISHER_PLATFORMS = new Set(['facebook', 'instagram']);
+const SUPPORTED_FACEBOOK_POSITIONS = new Set(['feed', 'marketplace', 'video_feeds']);
+const SUPPORTED_INSTAGRAM_POSITIONS = new Set(['stream', 'story', 'reels']);
+
 const buildPlacement = (placement = {}, platform = 'both') => {
   const publisherPlatforms = normalizeArray(placement.publisherPlatforms);
   const facebookPositions = normalizeArray(placement.facebookPositions);
   const instagramPositions = normalizeArray(placement.instagramPositions);
   const normalizedPlatform = String(platform || 'both').trim().toLowerCase();
+  const selectedPlatforms = normalizedPlatform === 'facebook'
+    ? ['facebook']
+    : normalizedPlatform === 'instagram'
+      ? ['instagram']
+      : (publisherPlatforms.length ? publisherPlatforms : ['facebook', 'instagram']);
 
-  if (normalizedPlatform === 'facebook') {
-    return {
-      publisher_platforms: ['facebook'],
-      facebook_positions: facebookPositions.length ? facebookPositions : ['feed', 'marketplace', 'video_feeds']
-    };
+  const invalidPlatform = selectedPlatforms.find((value) => !SUPPORTED_PUBLISHER_PLATFORMS.has(value));
+  if (invalidPlatform) {
+    throw buildStageErrorWithDetails('Ad set creation', `Unsupported publisher platform: ${invalidPlatform}.`, { invalidPlatform }, 400);
   }
-  if (normalizedPlatform === 'instagram') {
-    return {
-      publisher_platforms: ['instagram'],
-      instagram_positions: instagramPositions.length ? instagramPositions : ['stream', 'story', 'reels']
-    };
+  const invalidFacebookPosition = facebookPositions.find((value) => !SUPPORTED_FACEBOOK_POSITIONS.has(value));
+  if (invalidFacebookPosition) {
+    throw buildStageErrorWithDetails('Ad set creation', `Unsupported Facebook placement: ${invalidFacebookPosition}.`, { invalidFacebookPosition }, 400);
+  }
+  const invalidInstagramPosition = instagramPositions.find((value) => !SUPPORTED_INSTAGRAM_POSITIONS.has(value));
+  if (invalidInstagramPosition) {
+    throw buildStageErrorWithDetails('Ad set creation', `Unsupported Instagram placement: ${invalidInstagramPosition}.`, { invalidInstagramPosition }, 400);
   }
 
-  return {
-    publisher_platforms: publisherPlatforms.length ? publisherPlatforms : ['facebook', 'instagram'],
-    facebook_positions: facebookPositions.length ? facebookPositions : ['feed', 'marketplace', 'video_feeds'],
-    instagram_positions: instagramPositions.length ? instagramPositions : ['stream', 'story', 'reels']
-  };
+  const result = { publisher_platforms: selectedPlatforms };
+  if (selectedPlatforms.includes('facebook')) {
+    result.facebook_positions = facebookPositions.length ? facebookPositions : ['feed', 'marketplace', 'video_feeds'];
+  }
+  if (selectedPlatforms.includes('instagram')) {
+    result.instagram_positions = instagramPositions.length ? instagramPositions : ['stream', 'story', 'reels'];
+  }
+  return result;
 };
 
 const findBestTargetingMatch = (entries = [], term = '') => {
@@ -3806,6 +3818,7 @@ const createMetaAdStackFromCrud = async ({
   ageMin,
   ageMax,
   gender,
+  placement,
   interests,
   behaviors,
   primaryText,
@@ -4039,6 +4052,8 @@ const createMetaAdStackFromCrud = async ({
     }
     simpleTargeting.flexible_spec = [flexibleSpec];
   }
+
+  Object.assign(simpleTargeting, buildPlacement(placement, platform));
 
   if (!Array.isArray(simpleTargeting.geo_locations?.countries) || simpleTargeting.geo_locations.countries.some((country) => !/^[A-Z]{2}$/.test(country))) {
     throw buildStageErrorWithDetails('Ad set creation', 'Country targeting is invalid.', { targeting: simpleTargeting }, 400);
