@@ -1548,6 +1548,11 @@ const getTargetingSearchTerms = (term = '') => {
   return [...new Set([original, americanSpelling].filter(Boolean))];
 };
 
+const extractTargetingSearchEntries = (response) => {
+  const body = response?.data && !Array.isArray(response.data) ? response.data : response;
+  return Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
+};
+
 const findBestTargetingMatch = (entries = [], term = '') => {
   const normalizedTerm = normalizeTargetingName(term);
   if (!normalizedTerm) return null;
@@ -1561,10 +1566,13 @@ const findBestTargetingMatch = (entries = [], term = '') => {
   return uniqueMatches.length === 1 ? uniqueMatches[0] : null;
 };
 
-const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {} }) => {
+const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {}, diagnosticContext = {}, diagnosticLogger = null }) => {
   const results = [];
   const unresolvedTerms = [];
   const seenIds = new Set();
+  const logTargetingStage = (payload) => {
+    if (typeof diagnosticLogger === 'function') diagnosticLogger(payload);
+  };
 
   for (const rawTerm of terms) {
     const structuredTerm = rawTerm && typeof rawTerm === 'object' ? rawTerm : null;
@@ -1585,17 +1593,54 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
     try {
       const entries = [];
       for (const searchTerm of getTargetingSearchTerms(term)) {
-        const response = await graphRequest({
-          path: 'search',
-          params: {
-            type,
-            q: searchTerm,
-            limit: 10,
-            ...extraParams
-          },
-          accessToken
+        logTargetingStage({
+          ...diagnosticContext,
+          stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
+          outcome: 'start',
+          details: { term, query: searchTerm, type, ...extraParams }
         });
-        entries.push(...(Array.isArray(response?.data) ? response.data : []));
+        let response;
+        try {
+          response = await graphRequest({
+            path: 'search',
+            params: {
+              type,
+              q: searchTerm,
+              fields: 'id,name',
+              limit: 10,
+              ...extraParams
+            },
+            accessToken,
+            returnResponse: true
+          });
+          const searchEntries = extractTargetingSearchEntries(response);
+          entries.push(...searchEntries);
+          logTargetingStage({
+            ...diagnosticContext,
+            stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
+            outcome: 'success',
+            details: {
+              term,
+              query: searchTerm,
+              type,
+              httpStatus: response?.status || null,
+              resultCount: searchEntries.length,
+              results: searchEntries.slice(0, 10).map((entry) => ({
+                id: String(entry?.id || '').trim(),
+                name: String(entry?.name || '').trim()
+              }))
+            }
+          });
+        } catch (error) {
+          logTargetingStage({
+            ...diagnosticContext,
+            stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
+            outcome: 'failure',
+            error,
+            details: { term, query: searchTerm, type }
+          });
+          throw error;
+        }
         if (findBestTargetingMatch(entries, term)) break;
       }
       const best = findBestTargetingMatch(entries, term);
@@ -1603,11 +1648,23 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
       const name = String(best?.name || '').trim();
       if (!/^\d+$/.test(id) || !name || seenIds.has(id)) {
         unresolvedTerms.push(term);
+        logTargetingStage({
+          ...diagnosticContext,
+          stage: type === 'adinterest' ? 'interest_match' : 'behavior_match',
+          outcome: 'failure',
+          details: { term, resultCount: entries.length, matchedCount: 0, unresolvedTerms: [term] }
+        });
         continue;
       }
 
       seenIds.add(id);
       results.push({ id, name });
+      logTargetingStage({
+        ...diagnosticContext,
+        stage: type === 'adinterest' ? 'interest_match' : 'behavior_match',
+        outcome: 'success',
+        details: { term, resultCount: entries.length, matchedCount: 1, matchedId: id, matchedName: name }
+      });
     } catch (error) {
       unresolvedTerms.push(term);
       console.warn(
@@ -4146,15 +4203,27 @@ const createMetaAdStackFromCrud = async ({
 
   const interestTerms = Array.isArray(interests) ? interests : parseDelimitedTerms(interests);
   const behaviorTerms = Array.isArray(behaviors) ? behaviors : parseDelimitedTerms(behaviors);
+  const getSelectedTargetingNames = (terms) => terms
+    .map((term) => String(term && typeof term === 'object' ? term.name || '' : term || '').trim())
+    .filter(Boolean);
   emitStage('interest_resolution', 'start', null, { selectedCount: interestTerms.length });
   let resolvedInterests;
   try {
     resolvedInterests = interestTerms.length
-      ? await resolveMetaTargetingEntries({ accessToken: resolvedAccessToken, terms: interestTerms, type: 'adinterest' })
+      ? await resolveMetaTargetingEntries({
+          accessToken: resolvedAccessToken,
+          terms: interestTerms,
+          type: 'adinterest',
+          diagnosticContext: { campaignId: localCampaignId, userId, flowName, adAccountId: resolvedAdAccountId },
+          diagnosticLogger: logPublishingStage
+        })
       : [];
     emitStage('interest_resolution', 'success', null, { resolvedCount: resolvedInterests.length });
   } catch (error) {
-    emitStage('interest_resolution', 'failure', error, { selectedCount: interestTerms.length });
+    emitStage('interest_resolution', 'failure', error, {
+      selectedCount: interestTerms.length,
+      unresolvedTerms: error?.details?.unresolvedTerms || getSelectedTargetingNames(interestTerms)
+    });
     throw error;
   }
 
@@ -4162,11 +4231,21 @@ const createMetaAdStackFromCrud = async ({
   let resolvedBehaviors;
   try {
     resolvedBehaviors = behaviorTerms.length
-      ? await resolveMetaTargetingEntries({ accessToken: resolvedAccessToken, terms: behaviorTerms, type: 'adTargetingCategory', extraParams: { class: 'behaviors' } })
+      ? await resolveMetaTargetingEntries({
+          accessToken: resolvedAccessToken,
+          terms: behaviorTerms,
+          type: 'adTargetingCategory',
+          extraParams: { class: 'behaviors' },
+          diagnosticContext: { campaignId: localCampaignId, userId, flowName, adAccountId: resolvedAdAccountId },
+          diagnosticLogger: logPublishingStage
+        })
       : [];
     emitStage('behavior_resolution', 'success', null, { resolvedCount: resolvedBehaviors.length });
   } catch (error) {
-    emitStage('behavior_resolution', 'failure', error, { selectedCount: behaviorTerms.length });
+    emitStage('behavior_resolution', 'failure', error, {
+      selectedCount: behaviorTerms.length,
+      unresolvedTerms: error?.details?.unresolvedTerms || getSelectedTargetingNames(behaviorTerms)
+    });
     throw error;
   }
 
