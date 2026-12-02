@@ -1567,19 +1567,10 @@ const normalizeTargetingMatchName = (value = '') => normalizeTargetingName(
   String(value || '').replace(/\s+\([^()]*\)\s*$/, '')
 );
 
-// Discovery probes only. Alternative results are never eligible for
-// resolution unless a separately verified mapping is added to the matcher.
-const INTEREST_DISCOVERY_TERMS = new Map([
-  ['facebook marketing', ['Facebook', 'Facebook advertising', 'Facebook ads', 'social media marketing']],
-  ['instagram marketing', ['Instagram', 'Instagram advertising', 'Instagram ads', 'social media marketing']],
-  ['business management', ['business', 'management']],
-  ['whatsapp business', ['WhatsApp', 'business messaging']]
-]);
-
 const getInterestDiscoverySearchTerms = (term = '') => {
   const original = String(term || '').trim();
-  const alternatives = INTEREST_DISCOVERY_TERMS.get(normalizeTargetingMatchName(original)) || [];
-  return [...new Set([original, ...alternatives].filter(Boolean))];
+  const normalized = normalizeTargetingMatchName(original);
+  return [...new Set([original, normalized].filter(Boolean))];
 };
 
 const getTargetingMatchKeys = (value = '', type = 'adinterest') => {
@@ -1589,22 +1580,17 @@ const getTargetingMatchKeys = (value = '', type = 'adinterest') => {
   return alias ? [normalized, alias] : [normalized];
 };
 
-// A partial interest match is allowed only when Meta adds a harmless
-// descriptor to the selected phrase. This deliberately excludes meaningful
-// category words such as "services" or "organisations".
-const SAFE_INTEREST_PARTIAL_QUALIFIERS = new Set([
-  'ad', 'ads', 'advertising', 'audience', 'audiences', 'interest', 'interests'
-]);
-
 const isSafeInterestPartialMatch = (entryName, selectedName) => {
   const candidate = normalizeTargetingMatchName(entryName);
   const selected = normalizeTargetingMatchName(selectedName);
-  if (!candidate || !selected || candidate === selected || !candidate.startsWith(`${selected} `)) return false;
+  if (!candidate || !selected || candidate === selected) return false;
 
-  const selectedTokenCount = selected.split(' ').length;
-  const candidateTokens = candidate.split(' ');
-  const extraTokens = candidateTokens.slice(selectedTokenCount);
-  return extraTokens.length > 0 && extraTokens.every((token) => SAFE_INTEREST_PARTIAL_QUALIFIERS.has(token));
+  // A candidate is relevant only when the complete generated phrase appears
+  // as a contiguous word phrase. This supports arbitrary industries and
+  // Meta-added descriptors without treating a shorter name as equivalent.
+  return candidate.includes(` ${selected} `) ||
+    candidate.startsWith(`${selected} `) ||
+    candidate.endsWith(` ${selected}`);
 };
 
 const findBestTargetingMatch = (entries = [], term = '', type = 'adinterest') => {
@@ -1661,7 +1647,7 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
     }
 
     try {
-      const originalEntries = [];
+      const entries = [];
       const searchTerms = type === 'adinterest'
         ? getInterestDiscoverySearchTerms(term)
         : getTargetingSearchTerms(term);
@@ -1696,7 +1682,7 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
             returnResponse: true
           });
           const searchEntries = extractTargetingSearchEntries(response);
-          if (!isAlternative) originalEntries.push(...searchEntries);
+          entries.push(...searchEntries);
           logTargetingStage({
             ...diagnosticContext,
             stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
@@ -1732,13 +1718,13 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
           throw error;
         }
         if (!isAlternative) {
-          originalMatch = findBestTargetingMatch(originalEntries, term, type);
+          originalMatch = findBestTargetingMatch(entries, term, type);
           if (originalMatch) break;
         }
       }
-      // Alternative search responses are diagnostic-only and can never be
-      // selected for the final targeting payload.
-      const best = originalMatch || (type === 'adinterest' ? null : findBestTargetingMatch(originalEntries, term, type));
+      // Alternative queries may resolve a term, but only through the same
+      // exact/alias/strict phrase matcher. No first-result fallback exists.
+      const best = originalMatch || findBestTargetingMatch(entries, term, type);
       const id = String(best?.id || '').trim();
       const name = String(best?.name || '').trim();
       if (!/^\d+$/.test(id) || !name || seenIds.has(id)) {
@@ -1749,7 +1735,7 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
           outcome: 'failure',
           details: {
             originalTerm: term,
-            resultCount: originalEntries.length,
+            resultCount: entries.length,
             matchedCount: 0,
             alternativeSearches: Math.max(0, searchTerms.length - 1),
             unresolvedTerms: [term]
@@ -1764,7 +1750,7 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
         ...diagnosticContext,
         stage: type === 'adinterest' ? 'interest_match' : 'behavior_match',
         outcome: 'success',
-        details: { term, resultCount: originalEntries.length, matchedCount: 1, matchedId: id, matchedName: name }
+        details: { term, resultCount: entries.length, matchedCount: 1, matchedId: id, matchedName: name }
       });
     } catch (error) {
       unresolvedTerms.push(term);
