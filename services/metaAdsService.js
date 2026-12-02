@@ -1502,13 +1502,37 @@ const buildPlacement = (placement = {}, platform = 'both') => {
   return result;
 };
 
+const normalizeTargetingName = (value = '') => String(value || '')
+  .normalize('NFKD')
+  .replace(/[\u0300-\u036f]/g, '')
+  .toLowerCase()
+  // Meta commonly returns American spelling while older saved selections may
+  // contain the British spelling. This is a spelling normalization only; it
+  // does not make similar or partial names match.
+  .replace(/\bbehaviou?rs?\b/g, (word) => word.startsWith('behaviour') ? word.replace('behaviour', 'behavior') : word)
+  .replace(/[^a-z0-9]+/g, ' ')
+  .trim()
+  .replace(/\s+/g, ' ');
+
+const getTargetingSearchTerms = (term = '') => {
+  const original = String(term || '').trim();
+  const americanSpelling = original.replace(/\bbehaviou?rs?\b/gi, (word) => word.toLowerCase().startsWith('behaviour')
+    ? word.replace(/behaviour/i, 'behavior')
+    : word);
+  return [...new Set([original, americanSpelling].filter(Boolean))];
+};
+
 const findBestTargetingMatch = (entries = [], term = '') => {
-  const normalizedTerm = String(term || '').trim().toLowerCase();
+  const normalizedTerm = normalizeTargetingName(term);
   if (!normalizedTerm) return null;
 
-  return entries.find(
-    (entry) => String(entry?.name || '').trim().toLowerCase() === normalizedTerm
+  const matches = entries.filter(
+    (entry) => normalizeTargetingName(entry?.name) === normalizedTerm
   );
+  const uniqueMatches = matches.filter((entry, index, list) =>
+    index === list.findIndex((candidate) => String(candidate?.id || '').trim() === String(entry?.id || '').trim())
+  );
+  return uniqueMatches.length === 1 ? uniqueMatches[0] : null;
 };
 
 const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {} }) => {
@@ -1533,18 +1557,21 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
     }
 
     try {
-      const response = await graphRequest({
-        path: 'search',
-        params: {
-          type,
-          q: term,
-          limit: 10,
-          ...extraParams
-        },
-        accessToken
-      });
-
-      const entries = Array.isArray(response?.data) ? response.data : [];
+      const entries = [];
+      for (const searchTerm of getTargetingSearchTerms(term)) {
+        const response = await graphRequest({
+          path: 'search',
+          params: {
+            type,
+            q: searchTerm,
+            limit: 10,
+            ...extraParams
+          },
+          accessToken
+        });
+        entries.push(...(Array.isArray(response?.data) ? response.data : []));
+        if (findBestTargetingMatch(entries, term)) break;
+      }
       const best = findBestTargetingMatch(entries, term);
       const id = String(best?.id || '').trim();
       const name = String(best?.name || '').trim();

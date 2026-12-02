@@ -563,6 +563,7 @@ const continueCampaignMetaCreation = async ({
     adAccountId,
     configuredPageId,
     normalizedPayload,
+  desiredStatus = 'active',
     imageFile,
     videoFile,
     companyContext
@@ -648,7 +649,7 @@ const continueCampaignMetaCreation = async ({
             videoUrl: normalizedPayload.videoUrl,
             videoFileBuffer: videoFile?.buffer,
             videoFileName: videoFile?.originalname,
-            status: normalizedPayload.status,
+            status: desiredStatus,
             onAdCreationPending: async (partialData) => {
                 const saved = await Campaign.findByIdAndUpdate(campaignId, { $set: {
                     metaCampaignId: partialData.metaCampaignId,
@@ -746,6 +747,7 @@ const continueCampaignMetaCreation = async ({
                     ...(metaError.partialData?.metaCampaignId ? { metaCampaignId: metaError.partialData.metaCampaignId } : {}),
                     ...(metaError.partialData?.metaAdSetId ? { metaAdSetId: metaError.partialData.metaAdSetId } : {}),
                     ...(metaError.partialData?.metaCreativeId ? { metaCreativeId: metaError.partialData.metaCreativeId } : {}),
+                    status: 'draft',
                     lifecycleStatus: 'rejected',
                     reviewStatus: 'rejected',
                     deliveryStatus: 'rejected',
@@ -1256,7 +1258,11 @@ exports.createCampaign = async (req, res) => {
         }
 
         const requestedStatus = String(normalizedPayload.status || 'draft').trim().toLowerCase();
-        normalizedPayload.status = ['active', 'paused'].includes(requestedStatus) ? requestedStatus : 'draft';
+        const desiredStatus = ['active', 'paused'].includes(requestedStatus) ? requestedStatus : 'draft';
+        // The local record is not published until the complete Meta stack and
+        // activation have succeeded. Keep the requested state for the async
+        // Meta call without exposing it as a local active campaign.
+        normalizedPayload.status = 'draft';
         normalizedPayload.lifecycleStatus = 'publishing';
         normalizedPayload.reviewStatus = 'pending_review';
         normalizedPayload.deliveryStatus = 'publishing';
@@ -1276,6 +1282,7 @@ exports.createCampaign = async (req, res) => {
             adAccountId: String(req.body?.adAccountId || normalizedPayload.adAccountId || '').trim(),
             configuredPageId: String(req.body?.configuredPageId || req.body?.pageId || normalizedPayload.configuredPageId || '').trim(),
             normalizedPayload,
+            desiredStatus,
             imageFile,
             videoFile,
             companyContext: resolveCompanyStorageContext(req)
@@ -2077,8 +2084,11 @@ exports.publishCampaign = async (req, res) => {
                     campaign.metaCreativeId = partial.metaCreativeId || campaign.metaCreativeId;
                     campaign.metaResponse = { reconciliationRequired: Boolean(metaError.reconciliationRequired), partialData: partial };
                 }
-                campaign.lifecycleStatus = 'draft';
-                campaign.deliveryStatus = 'not_published';
+                campaign.status = 'draft';
+                campaign.lifecycleStatus = 'rejected';
+                campaign.reviewStatus = 'rejected';
+                campaign.deliveryStatus = 'rejected';
+                campaign.reviewNotes = buildMetaCreateErrorMessage(metaError);
                 await campaign.save();
                 return res.status(metaError.status || 400).json({
                     success: false,
@@ -2113,8 +2123,11 @@ exports.publishCampaign = async (req, res) => {
                 adId: campaign.metaAdId
             });
         } catch (metaError) {
-            campaign.lifecycleStatus = 'draft';
-            campaign.deliveryStatus = 'paused';
+            campaign.status = 'draft';
+            campaign.lifecycleStatus = 'rejected';
+            campaign.reviewStatus = 'rejected';
+            campaign.deliveryStatus = 'rejected';
+            campaign.reviewNotes = buildMetaCreateErrorMessage(metaError);
             await campaign.save();
             return sendMetaError(res, metaError, 'Meta campaign publish failed');
         }
