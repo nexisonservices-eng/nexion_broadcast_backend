@@ -1561,15 +1561,21 @@ const INTEREST_NAME_ALIASES = new Map([
   ['customer relationship management', 'crm']
 ]);
 
+// Meta may append the targeting category in parentheses. Remove only that
+// trailing qualifier for comparison; the original result name is preserved.
+const normalizeTargetingMatchName = (value = '') => normalizeTargetingName(
+  String(value || '').replace(/\s+\([^()]*\)\s*$/, '')
+);
+
 const getTargetingMatchKeys = (value = '', type = 'adinterest') => {
-  const normalized = normalizeTargetingName(value);
+  const normalized = normalizeTargetingMatchName(value);
   if (type !== 'adinterest' || !normalized) return normalized ? [normalized] : [];
   const alias = INTEREST_NAME_ALIASES.get(normalized);
   return alias ? [normalized, alias] : [normalized];
 };
 
 const findBestTargetingMatch = (entries = [], term = '', type = 'adinterest') => {
-  const normalizedTerm = normalizeTargetingName(term);
+  const normalizedTerm = normalizeTargetingMatchName(term);
   if (!normalizedTerm) return null;
 
   const uniqueById = (matches) => matches.filter((entry, index, list) =>
@@ -1578,13 +1584,13 @@ const findBestTargetingMatch = (entries = [], term = '', type = 'adinterest') =>
 
   // Exact normalized matches always win over aliases.
   const exactMatches = uniqueById(entries.filter(
-    (entry) => normalizeTargetingName(entry?.name) === normalizedTerm
+    (entry) => normalizeTargetingMatchName(entry?.name) === normalizedTerm
   ));
   if (exactMatches.length) return exactMatches.length === 1 ? exactMatches[0] : null;
 
   const matchKeys = getTargetingMatchKeys(term, type);
   const aliasMatches = uniqueById(entries.filter((entry) =>
-    matchKeys.includes(normalizeTargetingName(entry?.name))
+    matchKeys.includes(normalizeTargetingMatchName(entry?.name))
   ));
   return aliasMatches.length === 1 ? aliasMatches[0] : null;
 };
