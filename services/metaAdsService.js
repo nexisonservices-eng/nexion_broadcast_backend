@@ -1413,21 +1413,32 @@ const findBestTargetingMatch = (entries = [], term = '') => {
   const normalizedTerm = String(term || '').trim().toLowerCase();
   if (!normalizedTerm) return null;
 
-  const exact = entries.find(
+  return entries.find(
     (entry) => String(entry?.name || '').trim().toLowerCase() === normalizedTerm
   );
-  if (exact) return exact;
-
-  return entries.find((entry) =>
-    String(entry?.name || '').trim().toLowerCase().includes(normalizedTerm)
-  ) || entries[0] || null;
 };
 
 const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {} }) => {
   const results = [];
+  const unresolvedTerms = [];
   const seenIds = new Set();
 
-  for (const term of terms) {
+  for (const rawTerm of terms) {
+    const structuredTerm = rawTerm && typeof rawTerm === 'object' ? rawTerm : null;
+    const term = String(structuredTerm?.name || rawTerm || '').trim();
+    const suppliedId = String(structuredTerm?.id || '').trim();
+    if (!term) continue;
+
+    if (suppliedId) {
+      if (!/^\d+$/.test(suppliedId) || seenIds.has(suppliedId)) {
+        if (!/^\d+$/.test(suppliedId)) unresolvedTerms.push(term);
+        continue;
+      }
+      seenIds.add(suppliedId);
+      results.push({ id: suppliedId, name: term });
+      continue;
+    }
+
     try {
       const response = await graphRequest({
         path: 'search',
@@ -1443,17 +1454,30 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
       const entries = Array.isArray(response?.data) ? response.data : [];
       const best = findBestTargetingMatch(entries, term);
       const id = String(best?.id || '').trim();
-      const name = String(best?.name || term).trim();
-      if (!id || seenIds.has(id)) continue;
+      const name = String(best?.name || '').trim();
+      if (!/^\d+$/.test(id) || !name || seenIds.has(id)) {
+        unresolvedTerms.push(term);
+        continue;
+      }
 
       seenIds.add(id);
       results.push({ id, name });
     } catch (error) {
+      unresolvedTerms.push(term);
       console.warn(
         '[Meta Ads] Targeting lookup failed:',
         JSON.stringify({ term, type, message: extractApiErrorMessage(error) })
       );
     }
+  }
+
+  if (unresolvedTerms.length) {
+    throw buildStageErrorWithDetails(
+      'Ad set creation',
+      `Unable to resolve selected ${type === 'adinterest' ? 'interests' : 'behaviors'}: ${[...new Set(unresolvedTerms)].join(', ')}`,
+      { type, unresolvedTerms: [...new Set(unresolvedTerms)] },
+      400
+    );
   }
 
   return results;
@@ -3737,17 +3761,30 @@ const createMetaCampaignFromCrud = async ({ userId, name, objective, status, acc
 
 const parseTargetingCountriesFromCrud = (targeting) => {
   const tokens = parseDelimitedTerms(targeting);
+  if (!tokens.length) return ['IN'];
+
+  const unresolvedCountries = [];
   const countries = tokens
     .map((token) => {
       const normalizedToken = String(token || '').trim().toUpperCase();
       if (/^[A-Z]{2}$/.test(normalizedToken)) {
         return normalizedToken;
       }
-      return COUNTRY_NAME_TO_CODE[normalizeCountryToken(token)] || '';
-    })
-    .filter(Boolean);
+      const countryCode = COUNTRY_NAME_TO_CODE[normalizeCountryToken(token)] || '';
+      if (!countryCode) unresolvedCountries.push(token);
+      return countryCode;
+    });
 
-  return countries.length ? countries : ['IN'];
+  if (unresolvedCountries.length) {
+    throw buildStageErrorWithDetails(
+      'Ad set creation',
+      `Unable to resolve selected countries: ${[...new Set(unresolvedCountries)].join(', ')}`,
+      { unresolvedCountries: [...new Set(unresolvedCountries)] },
+      400
+    );
+  }
+
+  return countries;
 };
 
 const createMetaAdStackFromCrud = async ({
@@ -3802,11 +3839,20 @@ const createMetaAdStackFromCrud = async ({
   ).trim();
   const normalizedStatus = String(status || '').trim().toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'PAUSED';
   const resolvedOptimizationGoal = normalizeOptimizationGoalForCrudObjective(objective, optimizationGoal);
+  const normalizedGender = String(gender || 'all').trim().toLowerCase();
+  if (!['all', 'male', 'female'].includes(normalizedGender)) {
+    throw buildStageErrorWithDetails(
+      'Ad set creation',
+      'Gender must be all, male, or female.',
+      { gender },
+      400
+    );
+  }
   const genders = [];
   const partialData = {};
 
-  if (String(gender || '').toLowerCase() === 'male') genders.push(1);
-  if (String(gender || '').toLowerCase() === 'female') genders.push(2);
+  if (normalizedGender === 'male') genders.push(1);
+  if (normalizedGender === 'female') genders.push(2);
 
   if (!resolvedPageId) {
     throw buildStageErrorWithDetails(
@@ -3851,8 +3897,8 @@ const createMetaAdStackFromCrud = async ({
     );
   }
 
-  const interestTerms = parseDelimitedTerms(interests);
-  const behaviorTerms = parseDelimitedTerms(behaviors);
+  const interestTerms = Array.isArray(interests) ? interests : parseDelimitedTerms(interests);
+  const behaviorTerms = Array.isArray(behaviors) ? behaviors : parseDelimitedTerms(behaviors);
   const [resolvedInterests, resolvedBehaviors] = await Promise.all([
     interestTerms.length
       ? resolveMetaTargetingEntries({
@@ -3870,6 +3916,8 @@ const createMetaAdStackFromCrud = async ({
         })
       : Promise.resolve([])
   ]);
+  const targetingCountries = parseTargetingCountriesFromCrud(targeting);
+  const targetingLocationTerms = parseDelimitedTerms(targeting);
 
   const creativeUpload = await uploadCreativeAsset({
     fileBuffer: normalizedMediaType === 'video' ? videoFileBuffer : imageFileBuffer,
@@ -3956,14 +4004,22 @@ const createMetaAdStackFromCrud = async ({
   // Link the local record before creating the remaining ad assets.
   await onCampaignCreated?.(partialData.metaCampaignId);
 
-  const targetingCountries = parseTargetingCountriesFromCrud(targeting);
-  const targetingLocationTerms = parseDelimitedTerms(targeting);
+  const normalizedAgeMin = Number(ageMin || 18);
+  const normalizedAgeMax = Number(ageMax || 65);
+  if (!Number.isFinite(normalizedAgeMin) || !Number.isFinite(normalizedAgeMax) || normalizedAgeMin < 13 || normalizedAgeMax > 65 || normalizedAgeMin > normalizedAgeMax) {
+    throw buildStageErrorWithDetails(
+      'Ad set creation',
+      'Age range must be valid and between 13 and 65.',
+      { ageMin, ageMax },
+      400
+    );
+  }
   const simpleTargeting = {
     geo_locations: {
       countries: targetingCountries
     },
-    age_min: Math.max(13, Number(ageMin || 18)),
-    age_max: Math.min(65, Number(ageMax || 65)),
+    age_min: normalizedAgeMin,
+    age_max: normalizedAgeMax,
     targeting_automation: {
       advantage_audience: env.advantageAudience === 1 ? 1 : 0
     }
@@ -3982,6 +4038,16 @@ const createMetaAdStackFromCrud = async ({
       flexibleSpec.behaviors = resolvedBehaviors;
     }
     simpleTargeting.flexible_spec = [flexibleSpec];
+  }
+
+  if (!Array.isArray(simpleTargeting.geo_locations?.countries) || simpleTargeting.geo_locations.countries.some((country) => !/^[A-Z]{2}$/.test(country))) {
+    throw buildStageErrorWithDetails('Ad set creation', 'Country targeting is invalid.', { targeting: simpleTargeting }, 400);
+  }
+  if (simpleTargeting.flexible_spec?.some((entry) =>
+    (entry.interests || []).some((item) => !/^\d+$/.test(String(item?.id || '')) || !String(item?.name || '').trim()) ||
+    (entry.behaviors || []).some((item) => !/^\d+$/.test(String(item?.id || '')) || !String(item?.name || '').trim())
+  )) {
+    throw buildStageErrorWithDetails('Ad set creation', 'Detailed targeting contains an invalid Meta interest or behavior.', { targeting: simpleTargeting }, 400);
   }
 
   await onTargetingResolved?.({
