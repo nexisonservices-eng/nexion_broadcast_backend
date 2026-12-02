@@ -1,6 +1,24 @@
 // models/Campaign.js
 const mongoose = require('mongoose');
 
+const campaignLocationSchema = new mongoose.Schema({
+    type: {
+        type: String,
+        enum: ['country', 'region', 'city', 'zip', 'custom_location'],
+        required: true
+    },
+    key: { type: String, trim: true, default: '' },
+    name: { type: String, trim: true, required: true },
+    countryCode: { type: String, trim: true, uppercase: true, default: '' },
+    countryName: { type: String, trim: true, default: '' },
+    regionId: { type: String, trim: true, default: '' },
+    regionName: { type: String, trim: true, default: '' },
+    latitude: { type: Number, min: -90, max: 90, default: null },
+    longitude: { type: Number, min: -180, max: 180, default: null },
+    radius: { type: Number, min: 0, default: null },
+    distanceUnit: { type: String, enum: ['kilometer', 'mile', null], default: null }
+}, { _id: false });
+
 const campaignSchema = new mongoose.Schema({
     companyId: {
         type: String,
@@ -144,6 +162,10 @@ const campaignSchema = new mongoose.Schema({
     targetingSnapshot: {
         type: mongoose.Schema.Types.Mixed,
         default: null
+    },
+    targetingLocations: {
+        included: { type: [campaignLocationSchema], default: undefined },
+        excluded: { type: [campaignLocationSchema], default: undefined }
     },
     audience: {
         segmentId: {

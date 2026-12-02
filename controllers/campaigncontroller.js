@@ -212,6 +212,17 @@ const buildDraftFields = (req, payload = {}, existing = null) => {
             ? value.map((item) => String(item || '').trim()).filter(Boolean)
             : String(value || '').split(',').map((item) => item.trim()).filter(Boolean);
     }
+    const structuredLocations = payload.targetingLocations && typeof payload.targetingLocations === 'object'
+        ? payload.targetingLocations
+        : null;
+    const locationEntries = (value) => Array.isArray(value) ? value.filter((item) => item && typeof item === 'object') : [];
+    const structuredLocationFields = {};
+    if (structuredLocations && (locationEntries(structuredLocations.included).length || locationEntries(structuredLocations.excluded).length)) {
+        structuredLocationFields.targetingLocations = {
+            included: locationEntries(structuredLocations.included),
+            excluded: locationEntries(structuredLocations.excluded)
+        };
+    }
 
     return {
         name,
@@ -247,6 +258,7 @@ const buildDraftFields = (req, payload = {}, existing = null) => {
         retryPolicy: payload.retryPolicy || existing?.retryPolicy,
         compliancePolicy: payload.compliancePolicy || existing?.compliancePolicy,
         ...placementFields,
+        ...structuredLocationFields,
         updatedBy: req.user.id
     };
 };
@@ -273,7 +285,19 @@ const optionalTargetingNumber = (value) => {
 };
 
 const buildCampaignTargetingSnapshot = (payload = {}) => ({
-    locations: splitTargetingTerms(payload.targeting),
+    locations: payload.targetingLocations?.included?.length
+        ? payload.targetingLocations.included.map((location) => ({
+            name: String(location.name || '').trim(),
+            metaId: String(location.key || '').trim(),
+            type: location.type,
+            countryCode: location.countryCode,
+            countryName: location.countryName,
+            regionId: location.regionId,
+            regionName: location.regionName,
+            radius: location.radius,
+            distanceUnit: location.distanceUnit
+        }))
+        : splitTargetingTerms(payload.targeting),
     interests: splitTargetingTerms(payload.interests),
     behaviors: splitTargetingTerms(payload.behaviors),
     ageMin: optionalTargetingNumber(payload.ageMin),
@@ -592,6 +616,7 @@ const continueCampaignMetaCreation = async ({
                 facebookPositions: normalizedPayload.facebookPositions,
                 instagramPositions: normalizedPayload.instagramPositions
             },
+            targetingLocations: normalizedPayload.targetingLocations,
             onTargetingResolved: async (targetingSnapshot) => {
                 const selectedTargeting = normalizedPayload.targetingSnapshot;
                 const saved = await Campaign.findByIdAndUpdate(campaignId, {
@@ -2031,6 +2056,7 @@ exports.publishCampaign = async (req, res) => {
                     gender: campaign.gender,
                     interests: campaign.interests,
                     behaviors: campaign.behaviors,
+                    targetingLocations: campaign.targetingLocations,
                     primaryText: campaign.primaryText,
                     headline: campaign.headline,
                     description: campaign.description,

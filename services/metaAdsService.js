@@ -100,6 +100,83 @@ const parseDelimitedTerms = (value) =>
       .filter(Boolean)
   )];
 
+const META_LOCATION_TYPES = new Set(['country', 'region', 'city', 'zip']);
+const normalizeLocationSearchResult = (entry = {}) => {
+  const result = {
+    key: String(entry.key || entry.id || '').trim(),
+    name: String(entry.name || '').trim(),
+    type: String(entry.type || '').trim().toLowerCase(),
+    countryCode: String(entry.country_code || entry.countryCode || '').trim().toUpperCase(),
+    countryName: String(entry.country_name || entry.countryName || '').trim(),
+    regionId: String(entry.region_id || entry.regionId || '').trim(),
+    regionName: String(entry.region || entry.region_name || entry.regionName || '').trim()
+  };
+  if (Number.isFinite(Number(entry.latitude))) result.latitude = Number(entry.latitude);
+  if (Number.isFinite(Number(entry.longitude))) result.longitude = Number(entry.longitude);
+  return result;
+};
+
+const searchMetaLocations = async ({ userId, query, type = 'adgeolocation', latitude, longitude, distanceUnit = 'kilometer', limit = 10 } = {}) => {
+  const accessContext = await ensureConnectedMetaUser(userId, 'Meta location search');
+  const normalizedType = String(type || 'adgeolocation').trim().toLowerCase();
+  const normalizedQuery = String(query || '').trim();
+  const normalizedLimit = Math.min(25, Math.max(1, Number(limit) || 10));
+
+  if (normalizedType === 'adradiussuggestion') {
+    if (!Number.isFinite(Number(latitude)) || !Number.isFinite(Number(longitude))) {
+      throw buildStageErrorWithDetails('Meta location search', 'Latitude and longitude are required for radius suggestions.', {}, 400);
+    }
+    if (!['kilometer', 'mile'].includes(String(distanceUnit || '').trim().toLowerCase())) {
+      throw buildStageErrorWithDetails('Meta location search', 'Distance unit must be kilometer or mile.', {}, 400);
+    }
+  } else if (!normalizedQuery || normalizedQuery.length < 2 || normalizedQuery.length > 100) {
+    throw buildStageErrorWithDetails('Meta location search', 'Location search must be between 2 and 100 characters.', {}, 400);
+  }
+
+  const params = normalizedType === 'adradiussuggestion'
+    ? {
+        type: normalizedType,
+        latitude: Number(latitude),
+        longitude: Number(longitude),
+        distance_unit: String(distanceUnit).trim().toLowerCase()
+      }
+    : { type: 'adgeolocation', q: normalizedQuery, limit: normalizedLimit };
+
+  try {
+    const response = await graphRequest({
+      path: 'search',
+      params,
+      accessToken: accessContext.accessToken,
+      apiVersion: accessContext.apiVersion
+    });
+    const data = Array.isArray(response?.data) ? response.data : [];
+    if (normalizedType === 'adradiussuggestion') {
+      return {
+        type: normalizedType,
+        results: data.slice(0, normalizedLimit).map((entry) => ({
+          suggestedRadius: Number(entry.suggested_radius),
+          distanceUnit: String(entry.distance_unit || distanceUnit).trim().toLowerCase()
+        }))
+      };
+    }
+
+    const requestedType = META_LOCATION_TYPES.has(normalizedType) ? normalizedType : '';
+    return {
+      type: requestedType || 'adgeolocation',
+      results: data.map(normalizeLocationSearchResult)
+        .filter((entry) => entry.key && entry.name && (!requestedType || entry.type === requestedType))
+        .slice(0, normalizedLimit)
+    };
+  } catch (_error) {
+    throw buildStageErrorWithDetails(
+      'Meta location search',
+      'Meta location search failed. Verify Meta access and try again.',
+      { type: normalizedType },
+      502
+    );
+  }
+};
+
 const getEnvConfig = () => getMetaAdsConfig();
 
 const requireCanonicalMetaAdAccountId = (value, stage = 'Campaign creation') => {
@@ -1338,6 +1415,12 @@ const ensureConnectedMetaUser = async (userId, stage = 'Meta access') => {
 const buildTargeting = (targeting = {}) => {
   const env = getEnvConfig();
   const countries = normalizeArray(targeting.countries);
+  const geoLocations = targeting.targetingLocations
+    ? buildStructuredGeoLocations(targeting.targetingLocations, targeting)
+    : (countries.length ? { geo_locations: { countries } } : null);
+  if (!geoLocations) {
+    throw buildStageErrorWithDetails('Ad set creation', 'At least one included location is required.', {}, 400);
+  }
   const genders = normalizeArray(targeting.genders).map((value) => Number(value)).filter(Boolean);
   const interests = normalizeArray(targeting.interests)
     .map((interest) => ({
@@ -1354,9 +1437,7 @@ const buildTargeting = (targeting = {}) => {
   const customAudienceIds = normalizeArray(targeting.customAudienceIds);
 
   const result = {
-    geo_locations: {
-      countries: countries.length ? countries : ['IN']
-    },
+    ...geoLocations,
     age_min: Number(targeting.ageMin || 21),
     age_max: Number(targeting.ageMax || 45),
     targeting_automation: {
@@ -3773,7 +3854,9 @@ const createMetaCampaignFromCrud = async ({ userId, name, objective, status, acc
 
 const parseTargetingCountriesFromCrud = (targeting) => {
   const tokens = parseDelimitedTerms(targeting);
-  if (!tokens.length) return ['IN'];
+  if (!tokens.length) {
+    throw buildStageErrorWithDetails('Ad set creation', 'At least one location is required.', {}, 400);
+  }
 
   const unresolvedCountries = [];
   const countries = tokens
@@ -3799,6 +3882,58 @@ const parseTargetingCountriesFromCrud = (targeting) => {
   return countries;
 };
 
+const buildStructuredGeoLocations = (targetingLocations, legacyTargeting) => {
+  const structured = targetingLocations && typeof targetingLocations === 'object' ? targetingLocations : null;
+  const included = Array.isArray(structured?.included) ? structured.included : [];
+  const excluded = Array.isArray(structured?.excluded) ? structured.excluded : [];
+  if (!included.length && !excluded.length) {
+    return { geo_locations: { countries: parseTargetingCountriesFromCrud(legacyTargeting) } };
+  }
+  if (!included.length) {
+    throw buildStageErrorWithDetails('Ad set creation', 'At least one included location is required.', {}, 400);
+  }
+
+  const convert = (entries, fieldName) => {
+    const result = { countries: [], regions: [], cities: [], zips: [], custom_locations: [] };
+    for (const entry of entries) {
+      const type = String(entry?.type || '').trim().toLowerCase();
+      const name = String(entry?.name || '').trim();
+      const key = String(entry?.key || '').trim();
+      if (!['country', 'region', 'city', 'zip', 'custom_location'].includes(type) || !name) {
+        throw buildStageErrorWithDetails('Ad set creation', `Invalid ${fieldName} location selection.`, { entry }, 400);
+      }
+      if (type === 'country') {
+        if (!/^[A-Z]{2}$/.test(key)) throw buildStageErrorWithDetails('Ad set creation', `Invalid ${fieldName} country location key.`, { entry }, 400);
+        result.countries.push(key);
+      } else if (type === 'region' || type === 'city') {
+        if (!/^\d+$/.test(key)) throw buildStageErrorWithDetails('Ad set creation', `Invalid ${fieldName} ${type} location key.`, { entry }, 400);
+        result[type === 'region' ? 'regions' : 'cities'].push({ key });
+      } else if (type === 'zip') {
+        if (!key) throw buildStageErrorWithDetails('Ad set creation', `Invalid ${fieldName} ZIP location key.`, { entry }, 400);
+        result.zips.push({ key });
+      } else {
+        const latitude = Number(entry.latitude);
+        const longitude = Number(entry.longitude);
+        const radius = Number(entry.radius);
+        const distanceUnit = String(entry.distanceUnit || '').trim().toLowerCase();
+        if (!Number.isFinite(latitude) || latitude < -90 || latitude > 90 || !Number.isFinite(longitude) || longitude < -180 || longitude > 180 || !Number.isFinite(radius) || radius <= 0 || !['kilometer', 'mile'].includes(distanceUnit)) {
+          throw buildStageErrorWithDetails('Ad set creation', `Invalid ${fieldName} radius location.`, { entry }, 400);
+        }
+        result.custom_locations.push({ latitude, longitude, radius, distance_unit: distanceUnit, address_string: name });
+      }
+    }
+    Object.keys(result).forEach((key) => { if (!result[key].length) delete result[key]; });
+    return result;
+  };
+
+  const geoLocations = convert(included, 'included');
+  const excludedGeoLocations = excluded.length ? convert(excluded, 'excluded') : null;
+  return {
+    geo_locations: geoLocations,
+    ...(excludedGeoLocations ? { excluded_geo_locations: excludedGeoLocations } : {})
+  };
+};
+
 const createMetaAdStackFromCrud = async ({
   userId,
   accessToken,
@@ -3815,6 +3950,7 @@ const createMetaAdStackFromCrud = async ({
   endDate,
   platform,
   targeting,
+  targetingLocations,
   ageMin,
   ageMax,
   gender,
@@ -3929,7 +4065,8 @@ const createMetaAdStackFromCrud = async ({
         })
       : Promise.resolve([])
   ]);
-  const targetingCountries = parseTargetingCountriesFromCrud(targeting);
+  const structuredGeoLocations = buildStructuredGeoLocations(targetingLocations, targeting);
+  const targetingCountries = structuredGeoLocations.geo_locations.countries || [];
   const targetingLocationTerms = parseDelimitedTerms(targeting);
 
   const creativeUpload = await uploadCreativeAsset({
@@ -4028,9 +4165,7 @@ const createMetaAdStackFromCrud = async ({
     );
   }
   const simpleTargeting = {
-    geo_locations: {
-      countries: targetingCountries
-    },
+    ...structuredGeoLocations,
     age_min: normalizedAgeMin,
     age_max: normalizedAgeMax,
     targeting_automation: {
@@ -4055,8 +4190,10 @@ const createMetaAdStackFromCrud = async ({
 
   Object.assign(simpleTargeting, buildPlacement(placement, platform));
 
-  if (!Array.isArray(simpleTargeting.geo_locations?.countries) || simpleTargeting.geo_locations.countries.some((country) => !/^[A-Z]{2}$/.test(country))) {
-    throw buildStageErrorWithDetails('Ad set creation', 'Country targeting is invalid.', { targeting: simpleTargeting }, 400);
+  const geoLocationValues = Object.values(simpleTargeting.geo_locations || {});
+  if (!geoLocationValues.some((locations) => Array.isArray(locations) && locations.length) ||
+      (simpleTargeting.geo_locations.countries || []).some((country) => !/^[A-Z]{2}$/.test(country))) {
+    throw buildStageErrorWithDetails('Ad set creation', 'Location targeting is invalid.', { targeting: simpleTargeting }, 400);
   }
   if (simpleTargeting.flexible_spec?.some((entry) =>
     (entry.interests || []).some((item) => !/^\d+$/.test(String(item?.id || '')) || !String(item?.name || '').trim()) ||
@@ -5435,6 +5572,7 @@ module.exports = {
   getSetupBundle,
   getConnectionDiagnostics,
   getAdPreviews,
+  searchMetaLocations,
   getPageLeads,
   getAdAccountBillingSummary,
   verifyMetaAdsManagementPermission,

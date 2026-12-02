@@ -649,6 +649,28 @@ router.post('/save-adaccount', auth, async (req, res) => {
   }
 });
 
+router.get('/location-search', auth, async (req, res) => {
+  try {
+    const type = String(req.query.type || 'adgeolocation').trim().toLowerCase();
+    const result = await metaAdsService.searchMetaLocations({
+      userId: req.user.id,
+      query: req.query.q,
+      type,
+      latitude: req.query.latitude,
+      longitude: req.query.longitude,
+      distanceUnit: req.query.distanceUnit,
+      limit: req.query.limit
+    });
+    return res.json({ success: true, ...result });
+  } catch (error) {
+    return res.status(error.status || 502).json({
+      success: false,
+      error: error.message || 'Meta location search failed.',
+      details: error.details || null
+    });
+  }
+});
+
 router.get('/ads/:adId/previews', auth, async (req, res) => {
   try {
     const adId = String(req.params.adId || '').trim();
