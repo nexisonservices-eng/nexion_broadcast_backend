@@ -1491,12 +1491,13 @@ const buildTargeting = (targeting = {}) => {
 };
 
 const SUPPORTED_PUBLISHER_PLATFORMS = new Set(['facebook', 'instagram']);
-const SUPPORTED_FACEBOOK_POSITIONS = new Set(['feed', 'marketplace', 'video_feeds']);
+const SUPPORTED_FACEBOOK_POSITIONS = new Set(['feed', 'marketplace']);
 const SUPPORTED_INSTAGRAM_POSITIONS = new Set(['stream', 'story', 'reels']);
 
 const buildPlacement = (placement = {}, platform = 'both') => {
   const publisherPlatforms = normalizeArray(placement.publisherPlatforms);
-  const facebookPositions = normalizeArray(placement.facebookPositions);
+  const facebookPositions = normalizeArray(placement.facebookPositions)
+    .filter((value) => String(value || '').trim().toLowerCase() !== 'video_feeds');
   const instagramPositions = normalizeArray(placement.instagramPositions);
   const normalizedPlatform = String(platform || 'both').trim().toLowerCase();
   const selectedPlatforms = normalizedPlatform === 'facebook'
@@ -1520,7 +1521,7 @@ const buildPlacement = (placement = {}, platform = 'both') => {
 
   const result = { publisher_platforms: selectedPlatforms };
   if (selectedPlatforms.includes('facebook')) {
-    result.facebook_positions = facebookPositions.length ? facebookPositions : ['feed', 'marketplace', 'video_feeds'];
+    result.facebook_positions = facebookPositions.length ? facebookPositions : ['feed', 'marketplace'];
   }
   if (selectedPlatforms.includes('instagram')) {
     result.instagram_positions = instagramPositions.length ? instagramPositions : ['stream', 'story', 'reels'];
