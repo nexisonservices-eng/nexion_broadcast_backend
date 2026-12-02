@@ -393,11 +393,13 @@ const campaignSchema = new mongoose.Schema({
     },
     interests: {
         type: String,
-        trim: true
+        trim: true,
+        maxlength: [500, 'Interests cannot exceed 500 characters']
     },
     behaviors: {
         type: String,
-        trim: true
+        trim: true,
+        maxlength: [500, 'Behaviors cannot exceed 500 characters']
     },
     publisherPlatforms: {
         type: [String],
