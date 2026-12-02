@@ -1589,25 +1589,51 @@ const getTargetingMatchKeys = (value = '', type = 'adinterest') => {
   return alias ? [normalized, alias] : [normalized];
 };
 
+// A partial interest match is allowed only when Meta adds a harmless
+// descriptor to the selected phrase. This deliberately excludes meaningful
+// category words such as "services" or "organisations".
+const SAFE_INTEREST_PARTIAL_QUALIFIERS = new Set([
+  'ad', 'ads', 'advertising', 'audience', 'audiences', 'interest', 'interests'
+]);
+
+const isSafeInterestPartialMatch = (entryName, selectedName) => {
+  const candidate = normalizeTargetingMatchName(entryName);
+  const selected = normalizeTargetingMatchName(selectedName);
+  if (!candidate || !selected || candidate === selected || !candidate.startsWith(`${selected} `)) return false;
+
+  const selectedTokenCount = selected.split(' ').length;
+  const candidateTokens = candidate.split(' ');
+  const extraTokens = candidateTokens.slice(selectedTokenCount);
+  return extraTokens.length > 0 && extraTokens.every((token) => SAFE_INTEREST_PARTIAL_QUALIFIERS.has(token));
+};
+
 const findBestTargetingMatch = (entries = [], term = '', type = 'adinterest') => {
   const normalizedTerm = normalizeTargetingMatchName(term);
   if (!normalizedTerm) return null;
+
+  const validEntries = entries.filter((entry) => /^\d+$/.test(String(entry?.id || '').trim()));
 
   const uniqueById = (matches) => matches.filter((entry, index, list) =>
     index === list.findIndex((candidate) => String(candidate?.id || '').trim() === String(entry?.id || '').trim())
   );
 
   // Exact normalized matches always win over aliases.
-  const exactMatches = uniqueById(entries.filter(
+  const exactMatches = uniqueById(validEntries.filter(
     (entry) => normalizeTargetingMatchName(entry?.name) === normalizedTerm
   ));
   if (exactMatches.length) return exactMatches.length === 1 ? exactMatches[0] : null;
 
   const matchKeys = getTargetingMatchKeys(term, type);
-  const aliasMatches = uniqueById(entries.filter((entry) =>
+  const aliasMatches = uniqueById(validEntries.filter((entry) =>
     matchKeys.includes(normalizeTargetingMatchName(entry?.name))
   ));
-  return aliasMatches.length === 1 ? aliasMatches[0] : null;
+  if (aliasMatches.length) return aliasMatches.length === 1 ? aliasMatches[0] : null;
+
+  if (type !== 'adinterest') return null;
+  const partialMatches = uniqueById(validEntries.filter((entry) =>
+    isSafeInterestPartialMatch(entry?.name, term)
+  ));
+  return partialMatches.length === 1 ? partialMatches[0] : null;
 };
 
 const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {}, diagnosticContext = {}, diagnosticLogger = null, allowUnresolved = false }) => {
