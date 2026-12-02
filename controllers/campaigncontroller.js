@@ -101,6 +101,8 @@ const normalizeMetaApiError = (error) => {
         type: String(metaError?.type || ''),
         code: Number.isFinite(code) ? code : null,
         error_subcode: Number.isFinite(subcode) ? subcode : null,
+        error_user_title: String(metaError?.error_user_title || '').trim(),
+        error_user_msg: String(metaError?.error_user_msg || '').trim(),
         fbtrace_id: String(metaError?.fbtrace_id || '')
     };
 };
@@ -595,6 +597,8 @@ const continueCampaignMetaCreation = async ({
         }
 
         const metaResult = await metaAdsService.createMetaAdStackFromCrud({
+            localCampaignId: campaignId,
+            flowName: 'legacy_campaign_creation',
             userId,
             accessToken,
             adAccountId,
@@ -739,6 +743,15 @@ const continueCampaignMetaCreation = async ({
             message: reviewNotes,
             error: metaError?.message || metaError
         });
+        console.error('[Meta publishing stage]', JSON.stringify({
+            campaignId: String(campaignId || ''),
+            userId: String(userId || ''),
+            flowName: 'legacy_campaign_creation',
+            stage: normalizeMetaStage(metaError.stage),
+            outcome: 'failure',
+            adAccountId: String(metaError.partialData?.adAccountId || adAccountId || ''),
+            error: normalizeMetaApiError(metaError)
+        }));
 
         await Campaign.findByIdAndUpdate(
             campaignId,
@@ -2031,6 +2044,8 @@ exports.publishCampaign = async (req, res) => {
                     });
                 }
                 metaCampaign = await metaAdsService.createMetaAdStackFromCrud({
+                    localCampaignId: String(campaign._id),
+                    flowName: 'meta_ads_manager_publish',
                     userId: req.user.id,
                     accessToken: requestMetaAccessToken,
                     adAccountId: campaign.adAccountId,

@@ -1003,7 +1003,7 @@ const extractApiErrorMessage = (error) => {
 };
 
 const normalizeMetaApiError = (error) => {
-  const metaError = error?.response?.data?.error || error?.response?.data || {};
+  const metaError = error?.response?.data?.error || error?.response?.data?.metaError || error?.details?.error || error?.details?.metaError || error?.response?.data || {};
   const code = Number(metaError?.code);
   const subcode = Number(metaError?.error_subcode);
 
@@ -1012,8 +1012,34 @@ const normalizeMetaApiError = (error) => {
     type: String(metaError?.type || ''),
     code: Number.isFinite(code) ? code : null,
     error_subcode: Number.isFinite(subcode) ? subcode : null,
+    error_user_title: String(metaError?.error_user_title || '').trim(),
+    error_user_msg: String(metaError?.error_user_msg || '').trim(),
     fbtrace_id: String(metaError?.fbtrace_id || '')
   };
+};
+
+const logPublishingStage = ({
+  campaignId,
+  userId,
+  flowName = 'unknown',
+  stage,
+  outcome,
+  adAccountId,
+  error,
+  details = {}
+} = {}) => {
+  const payload = {
+    campaignId: String(campaignId || '').trim(),
+    userId: String(userId || '').trim(),
+    flowName: String(flowName || 'unknown').trim(),
+    stage: String(stage || '').trim(),
+    outcome: String(outcome || '').trim(),
+    adAccountId: normalizeAdAccountId(adAccountId),
+    ...(Object.keys(details).length ? { details } : {}),
+    ...(error ? { error: normalizeMetaApiError(error) } : {})
+  };
+  const logger = outcome === 'failure' ? console.error : console.info;
+  logger('[Meta publishing stage]', JSON.stringify(payload));
 };
 
 const logMetaApiRequest = ({
@@ -3962,6 +3988,8 @@ const buildStructuredGeoLocations = (targetingLocations, legacyTargeting) => {
 };
 
 const createMetaAdStackFromCrud = async ({
+  localCampaignId,
+  flowName = 'unknown',
   userId,
   accessToken,
   adAccountId,
@@ -4006,10 +4034,53 @@ const createMetaAdStackFromCrud = async ({
   logMetaRequest
 }) => {
   const env = getEnvConfig();
-  const accessContext = await ensureConnectedMetaUser(userId, 'Campaign creation');
+  const emitStage = (stage, outcome, error, details) => logPublishingStage({
+    campaignId: localCampaignId,
+    userId,
+    flowName,
+    stage,
+    outcome,
+    adAccountId: resolvedAdAccountId,
+    error,
+    details
+  });
+  let resolvedAdAccountId = '';
+  emitStage('meta_connection_lookup', 'start');
+  let accessContext;
+  try {
+    accessContext = await ensureConnectedMetaUser(userId, 'Campaign creation');
+    emitStage('meta_connection_lookup', 'success', null, { authSource: accessContext?.source || 'unknown' });
+  } catch (error) {
+    emitStage('meta_connection_lookup', 'failure', error);
+    throw error;
+  }
+
+  emitStage('token_resolution', 'start');
   const resolvedAccessToken = String(accessToken || accessContext.accessToken || '').trim();
-  const resolvedAdAccountId = toCanonicalAdAccountId(adAccountId || accessContext.connection?.selectedAdAccountId || '');
+  if (!resolvedAccessToken) {
+    const error = buildStageErrorWithDetails('Campaign creation', 'Meta access token is missing.', {}, 400);
+    emitStage('token_resolution', 'failure', error, { source: accessToken ? 'explicit' : 'connection' });
+    throw error;
+  }
+  emitStage('token_resolution', 'success', null, { source: accessToken ? 'explicit' : 'connection' });
+
+  emitStage('ad_account_resolution', 'start');
+  resolvedAdAccountId = toCanonicalAdAccountId(adAccountId || accessContext.connection?.selectedAdAccountId || '');
+  if (!resolvedAdAccountId) {
+    const error = buildStageErrorWithDetails('Campaign creation', 'Select a Meta ad account for this user before publishing campaigns.', {}, 400);
+    emitStage('ad_account_resolution', 'failure', error);
+    throw error;
+  }
+  emitStage('ad_account_resolution', 'success', null, { source: adAccountId ? 'request' : 'connection' });
+
+  emitStage('page_resolution', 'start');
   const resolvedPageId = String(configuredPageId || accessContext.connection?.selectedPageId || '').trim();
+  if (!resolvedPageId) {
+    const error = buildStageErrorWithDetails('Campaign creation', 'Select a Facebook Page for this user before publishing campaigns.', {}, 400);
+    emitStage('page_resolution', 'failure', error);
+    throw error;
+  }
+  emitStage('page_resolution', 'success', null, { source: configuredPageId ? 'request' : 'connection' });
   const resolvedPageAccessToken = String(
     decryptMetaToken(accessContext.connection?.selectedPageAccessToken || '') || ''
   ).trim();
@@ -4075,36 +4146,59 @@ const createMetaAdStackFromCrud = async ({
 
   const interestTerms = Array.isArray(interests) ? interests : parseDelimitedTerms(interests);
   const behaviorTerms = Array.isArray(behaviors) ? behaviors : parseDelimitedTerms(behaviors);
-  const [resolvedInterests, resolvedBehaviors] = await Promise.all([
-    interestTerms.length
-      ? resolveMetaTargetingEntries({
-          accessToken: resolvedAccessToken,
-          terms: interestTerms,
-          type: 'adinterest'
-        })
-      : Promise.resolve([]),
-    behaviorTerms.length
-      ? resolveMetaTargetingEntries({
-          accessToken: resolvedAccessToken,
-          terms: behaviorTerms,
-          type: 'adTargetingCategory',
-          extraParams: { class: 'behaviors' }
-        })
-      : Promise.resolve([])
-  ]);
-  const structuredGeoLocations = buildStructuredGeoLocations(targetingLocations, targeting);
+  emitStage('interest_resolution', 'start', null, { selectedCount: interestTerms.length });
+  let resolvedInterests;
+  try {
+    resolvedInterests = interestTerms.length
+      ? await resolveMetaTargetingEntries({ accessToken: resolvedAccessToken, terms: interestTerms, type: 'adinterest' })
+      : [];
+    emitStage('interest_resolution', 'success', null, { resolvedCount: resolvedInterests.length });
+  } catch (error) {
+    emitStage('interest_resolution', 'failure', error, { selectedCount: interestTerms.length });
+    throw error;
+  }
+
+  emitStage('behavior_resolution', 'start', null, { selectedCount: behaviorTerms.length });
+  let resolvedBehaviors;
+  try {
+    resolvedBehaviors = behaviorTerms.length
+      ? await resolveMetaTargetingEntries({ accessToken: resolvedAccessToken, terms: behaviorTerms, type: 'adTargetingCategory', extraParams: { class: 'behaviors' } })
+      : [];
+    emitStage('behavior_resolution', 'success', null, { resolvedCount: resolvedBehaviors.length });
+  } catch (error) {
+    emitStage('behavior_resolution', 'failure', error, { selectedCount: behaviorTerms.length });
+    throw error;
+  }
+
+  emitStage('location_resolution', 'start');
+  let structuredGeoLocations;
+  try {
+    structuredGeoLocations = buildStructuredGeoLocations(targetingLocations, targeting);
+    emitStage('location_resolution', 'success', null, { locationTypes: Object.keys(structuredGeoLocations.geo_locations || {}) });
+  } catch (error) {
+    emitStage('location_resolution', 'failure', error);
+    throw error;
+  }
   const targetingCountries = structuredGeoLocations.geo_locations.countries || [];
   const targetingLocationTerms = parseDelimitedTerms(targeting);
 
-  const creativeUpload = await uploadCreativeAsset({
-    fileBuffer: normalizedMediaType === 'video' ? videoFileBuffer : imageFileBuffer,
-    fileName: normalizedMediaType === 'video' ? videoFileName : imageFileName,
-    mediaUrl: normalizedMediaType === 'video' ? videoUrl : imageUrl,
-    mediaType: normalizedMediaType,
-    userId,
-    adAccountId: resolvedAdAccountId,
-    accessContext
-  });
+  emitStage('creative_upload', 'start');
+  let creativeUpload;
+  try {
+    creativeUpload = await uploadCreativeAsset({
+      fileBuffer: normalizedMediaType === 'video' ? videoFileBuffer : imageFileBuffer,
+      fileName: normalizedMediaType === 'video' ? videoFileName : imageFileName,
+      mediaUrl: normalizedMediaType === 'video' ? videoUrl : imageUrl,
+      mediaType: normalizedMediaType,
+      userId,
+      adAccountId: resolvedAdAccountId,
+      accessContext
+    });
+    emitStage('creative_upload', 'success');
+  } catch (error) {
+    emitStage('creative_upload', 'failure', error);
+    throw error;
+  }
 
   if (normalizedMediaType === 'video' && !creativeUpload?.videoId) {
     throw buildStageErrorWithDetails(
@@ -4134,6 +4228,7 @@ const createMetaAdStackFromCrud = async ({
   const campaignPath = buildAdAccountPath(resolvedAdAccountId, 'campaigns');
 
   let createdCampaignResponse;
+  emitStage('meta_campaign_post', 'start');
   try {
     createdCampaignResponse = await graphRequest({
       method: 'POST',
@@ -4149,6 +4244,7 @@ const createMetaAdStackFromCrud = async ({
       payload: campaignPayload,
       response: createdCampaignResponse
     });
+    emitStage('meta_campaign_post', 'success', null, { metaCampaignId: String(createdCampaignResponse?.data?.id || '').trim() });
   } catch (error) {
     logMetaRequest?.({
       stage: 'campaign',
@@ -4157,6 +4253,7 @@ const createMetaAdStackFromCrud = async ({
       payload: campaignPayload,
       error
     });
+    emitStage('meta_campaign_post', 'failure', error);
     const wrappedError = buildStageError('Campaign creation', error);
     wrappedError.partialData = partialData;
     throw wrappedError;
@@ -4291,6 +4388,7 @@ const createMetaAdStackFromCrud = async ({
 
   const adSetPath = buildAdAccountPath(resolvedAdAccountId, 'adsets');
   let createdAdSetResponse;
+  emitStage('ad_set_creation', 'start');
   try {
     createdAdSetResponse = await graphRequest({
       method: 'POST',
@@ -4306,6 +4404,7 @@ const createMetaAdStackFromCrud = async ({
       payload: adSetPayload,
       response: createdAdSetResponse
     });
+    emitStage('ad_set_creation', 'success', null, { metaAdSetId: String(createdAdSetResponse?.data?.id || '').trim() });
   } catch (error) {
     logMetaRequest?.({
       stage: 'adset',
@@ -4314,6 +4413,7 @@ const createMetaAdStackFromCrud = async ({
       payload: adSetPayload,
       error
     });
+    emitStage('ad_set_creation', 'failure', error);
     const wrappedError = buildStageError('Ad set creation', error);
     wrappedError.partialData = partialData;
     throw wrappedError;
@@ -4336,6 +4436,7 @@ const createMetaAdStackFromCrud = async ({
   }
 
   let createdCreative;
+  emitStage('creative_creation', 'start');
   try {
     createdCreative = await metaCreativeService.createCreative({
       campaignName: String(campaignName || 'Campaign').trim(),
@@ -4363,6 +4464,7 @@ const createMetaAdStackFromCrud = async ({
       extractApiErrorMessage,
       logMetaRequest
     });
+    emitStage('creative_creation', 'success', null, { metaCreativeId: String(createdCreative?.id || '').trim() });
   } catch (error) {
     logMetaRequest?.({
       stage: 'creative',
@@ -4373,6 +4475,7 @@ const createMetaAdStackFromCrud = async ({
       },
       error
     });
+    emitStage('creative_creation', 'failure', error);
     const wrappedError = error?.stage ? error : buildStageError('Creative creation', error);
     wrappedError.partialData = partialData;
     throw wrappedError;
@@ -4398,10 +4501,17 @@ const createMetaAdStackFromCrud = async ({
     status: normalizedStatus
   };
 
-  partialData.metaAdId = await adCreation.create({
-    partialData, effectiveAdAccountId: resolvedAdAccountId, resolvedAccessToken,
-    payload: adPayload, onPending: onAdCreationPending
-  });
+  emitStage('ad_creation', 'start');
+  try {
+    partialData.metaAdId = await adCreation.create({
+      partialData, effectiveAdAccountId: resolvedAdAccountId, resolvedAccessToken,
+      payload: adPayload, onPending: onAdCreationPending
+    });
+    emitStage('ad_creation', 'success', null, { metaAdId: partialData.metaAdId });
+  } catch (error) {
+    emitStage('ad_creation', 'failure', error);
+    throw error;
+  }
   partialData.adStatus = String(partialData.adStatus || '').trim().toUpperCase();
 
   await invalidateMetaCampaignCache({
