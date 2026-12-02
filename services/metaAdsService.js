@@ -1553,40 +1553,17 @@ const extractTargetingSearchEntries = (response) => {
   return Array.isArray(body?.data) ? body.data : Array.isArray(body) ? body : [];
 };
 
-// These are explicit Meta naming aliases, not fuzzy matching. Keep this list
-// intentionally small so a similar but unrelated targeting category cannot be
-// selected just because it appeared first in the search response.
-const INTEREST_NAME_ALIASES = new Map([
-  ['crm', 'customer relationship management'],
-  ['customer relationship management', 'crm']
-]);
-
-const getTargetingMatchKeys = (value = '', type = 'adinterest') => {
-  const normalized = normalizeTargetingName(value);
-  if (type !== 'adinterest' || !normalized) return normalized ? [normalized] : [];
-  const alias = INTEREST_NAME_ALIASES.get(normalized);
-  return alias ? [normalized, alias] : [normalized];
-};
-
-const findBestTargetingMatch = (entries = [], term = '', type = 'adinterest') => {
+const findBestTargetingMatch = (entries = [], term = '') => {
   const normalizedTerm = normalizeTargetingName(term);
   if (!normalizedTerm) return null;
 
-  const uniqueById = (matches) => matches.filter((entry, index, list) =>
+  const matches = entries.filter(
+    (entry) => normalizeTargetingName(entry?.name) === normalizedTerm
+  );
+  const uniqueMatches = matches.filter((entry, index, list) =>
     index === list.findIndex((candidate) => String(candidate?.id || '').trim() === String(entry?.id || '').trim())
   );
-
-  // Exact normalized matches always win over aliases.
-  const exactMatches = uniqueById(entries.filter(
-    (entry) => normalizeTargetingName(entry?.name) === normalizedTerm
-  ));
-  if (exactMatches.length) return exactMatches.length === 1 ? exactMatches[0] : null;
-
-  const matchKeys = getTargetingMatchKeys(term, type);
-  const aliasMatches = uniqueById(entries.filter((entry) =>
-    matchKeys.includes(normalizeTargetingName(entry?.name))
-  ));
-  return aliasMatches.length === 1 ? aliasMatches[0] : null;
+  return uniqueMatches.length === 1 ? uniqueMatches[0] : null;
 };
 
 const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {}, diagnosticContext = {}, diagnosticLogger = null }) => {
@@ -1664,9 +1641,9 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
           });
           throw error;
         }
-        if (findBestTargetingMatch(entries, term, type)) break;
+        if (findBestTargetingMatch(entries, term)) break;
       }
-      const best = findBestTargetingMatch(entries, term, type);
+      const best = findBestTargetingMatch(entries, term);
       const id = String(best?.id || '').trim();
       const name = String(best?.name || '').trim();
       if (!/^\d+$/.test(id) || !name || seenIds.has(id)) {
