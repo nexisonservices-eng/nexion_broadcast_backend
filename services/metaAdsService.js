@@ -1567,21 +1567,6 @@ const normalizeTargetingMatchName = (value = '') => normalizeTargetingName(
   String(value || '').replace(/\s+\([^()]*\)\s*$/, '')
 );
 
-// Discovery probes only. Alternative results are never eligible for
-// resolution unless a separately verified mapping is added to the matcher.
-const INTEREST_DISCOVERY_TERMS = new Map([
-  ['facebook marketing', ['Facebook', 'Facebook advertising', 'Facebook ads', 'social media marketing']],
-  ['instagram marketing', ['Instagram', 'Instagram advertising', 'Instagram ads', 'social media marketing']],
-  ['business management', ['business', 'management']],
-  ['whatsapp business', ['WhatsApp', 'business messaging']]
-]);
-
-const getInterestDiscoverySearchTerms = (term = '') => {
-  const original = String(term || '').trim();
-  const alternatives = INTEREST_DISCOVERY_TERMS.get(normalizeTargetingMatchName(original)) || [];
-  return [...new Set([original, ...alternatives].filter(Boolean))];
-};
-
 const getTargetingMatchKeys = (value = '', type = 'adinterest') => {
   const normalized = normalizeTargetingMatchName(value);
   if (type !== 'adinterest' || !normalized) return normalized ? [normalized] : [];
@@ -1610,7 +1595,7 @@ const findBestTargetingMatch = (entries = [], term = '', type = 'adinterest') =>
   return aliasMatches.length === 1 ? aliasMatches[0] : null;
 };
 
-const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {}, diagnosticContext = {}, diagnosticLogger = null, allowUnresolved = false }) => {
+const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'adinterest', extraParams = {}, diagnosticContext = {}, diagnosticLogger = null }) => {
   const results = [];
   const unresolvedTerms = [];
   const seenIds = new Set();
@@ -1635,25 +1620,13 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
     }
 
     try {
-      const originalEntries = [];
-      const searchTerms = type === 'adinterest'
-        ? getInterestDiscoverySearchTerms(term)
-        : getTargetingSearchTerms(term);
-      let originalMatch = null;
-      for (const searchTerm of searchTerms) {
-        const isAlternative = type === 'adinterest' && searchTerm !== term;
+      const entries = [];
+      for (const searchTerm of getTargetingSearchTerms(term)) {
         logTargetingStage({
           ...diagnosticContext,
           stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
           outcome: 'start',
-          details: {
-            originalTerm: term,
-            alternativeTerm: isAlternative ? searchTerm : null,
-            query: searchTerm,
-            diagnosticOnly: isAlternative,
-            type,
-            ...extraParams
-          }
+          details: { term, query: searchTerm, type, ...extraParams }
         });
         let response;
         try {
@@ -1670,16 +1643,14 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
             returnResponse: true
           });
           const searchEntries = extractTargetingSearchEntries(response);
-          if (!isAlternative) originalEntries.push(...searchEntries);
+          entries.push(...searchEntries);
           logTargetingStage({
             ...diagnosticContext,
             stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
             outcome: 'success',
             details: {
-              originalTerm: term,
-              alternativeTerm: isAlternative ? searchTerm : null,
+              term,
               query: searchTerm,
-              diagnosticOnly: isAlternative,
               type,
               httpStatus: response?.status || null,
               resultCount: searchEntries.length,
@@ -1695,24 +1666,13 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
             stage: type === 'adinterest' ? 'interest_search' : 'behavior_search',
             outcome: 'failure',
             error,
-            details: {
-              originalTerm: term,
-              alternativeTerm: isAlternative ? searchTerm : null,
-              query: searchTerm,
-              diagnosticOnly: isAlternative,
-              type
-            }
+            details: { term, query: searchTerm, type }
           });
           throw error;
         }
-        if (!isAlternative) {
-          originalMatch = findBestTargetingMatch(originalEntries, term, type);
-          if (originalMatch) break;
-        }
+        if (findBestTargetingMatch(entries, term, type)) break;
       }
-      // Alternative search responses are diagnostic-only and can never be
-      // selected for the final targeting payload.
-      const best = originalMatch || (type === 'adinterest' ? null : findBestTargetingMatch(originalEntries, term, type));
+      const best = findBestTargetingMatch(entries, term, type);
       const id = String(best?.id || '').trim();
       const name = String(best?.name || '').trim();
       if (!/^\d+$/.test(id) || !name || seenIds.has(id)) {
@@ -1721,13 +1681,7 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
           ...diagnosticContext,
           stage: type === 'adinterest' ? 'interest_match' : 'behavior_match',
           outcome: 'failure',
-          details: {
-            originalTerm: term,
-            resultCount: originalEntries.length,
-            matchedCount: 0,
-            alternativeSearches: Math.max(0, searchTerms.length - 1),
-            unresolvedTerms: [term]
-          }
+          details: { term, resultCount: entries.length, matchedCount: 0, unresolvedTerms: [term] }
         });
         continue;
       }
@@ -1738,7 +1692,7 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
         ...diagnosticContext,
         stage: type === 'adinterest' ? 'interest_match' : 'behavior_match',
         outcome: 'success',
-        details: { term, resultCount: originalEntries.length, matchedCount: 1, matchedId: id, matchedName: name }
+        details: { term, resultCount: entries.length, matchedCount: 1, matchedId: id, matchedName: name }
       });
     } catch (error) {
       unresolvedTerms.push(term);
@@ -1749,20 +1703,11 @@ const resolveMetaTargetingEntries = async ({ accessToken, terms = [], type = 'ad
     }
   }
 
-  const uniqueUnresolvedTerms = [...new Set(unresolvedTerms)];
-  if (uniqueUnresolvedTerms.length && allowUnresolved) {
-    return {
-      entries: results,
-      unresolvedTerms: uniqueUnresolvedTerms,
-      warning: `Meta could not resolve selected ${type === 'adinterest' ? 'interests' : 'behaviors'}: ${uniqueUnresolvedTerms.join(', ')}`
-    };
-  }
-
-  if (uniqueUnresolvedTerms.length) {
+  if (unresolvedTerms.length) {
     throw buildStageErrorWithDetails(
       'Ad set creation',
-      `Unable to resolve selected ${type === 'adinterest' ? 'interests' : 'behaviors'}: ${uniqueUnresolvedTerms.join(', ')}`,
-      { type, unresolvedTerms: uniqueUnresolvedTerms },
+      `Unable to resolve selected ${type === 'adinterest' ? 'interests' : 'behaviors'}: ${[...new Set(unresolvedTerms)].join(', ')}`,
+      { type, unresolvedTerms: [...new Set(unresolvedTerms)] },
       400
     );
   }
@@ -4153,7 +4098,6 @@ const createMetaAdStackFromCrud = async ({
   placement,
   interests,
   behaviors,
-  allowUnresolvedInterests = false,
   primaryText,
   headline,
   description,
@@ -4293,22 +4237,16 @@ const createMetaAdStackFromCrud = async ({
     .filter(Boolean);
   emitStage('interest_resolution', 'start', null, { selectedCount: interestTerms.length });
   let resolvedInterests;
-  let unresolvedInterestWarning = '';
   try {
-    const interestResolution = interestTerms.length
+    resolvedInterests = interestTerms.length
       ? await resolveMetaTargetingEntries({
           accessToken: resolvedAccessToken,
           terms: interestTerms,
           type: 'adinterest',
           diagnosticContext: { campaignId: localCampaignId, userId, flowName, adAccountId: resolvedAdAccountId },
-          diagnosticLogger: logPublishingStage,
-          allowUnresolved: allowUnresolvedInterests
+          diagnosticLogger: logPublishingStage
         })
       : [];
-    resolvedInterests = Array.isArray(interestResolution) ? interestResolution : interestResolution.entries;
-    unresolvedInterestWarning = Array.isArray(interestResolution)
-      ? ''
-      : String(interestResolution.warning || '').trim();
     emitStage('interest_resolution', 'success', null, { resolvedCount: resolvedInterests.length });
   } catch (error) {
     emitStage('interest_resolution', 'failure', error, {
@@ -4338,20 +4276,6 @@ const createMetaAdStackFromCrud = async ({
       unresolvedTerms: error?.details?.unresolvedTerms || getSelectedTargetingNames(behaviorTerms)
     });
     throw error;
-  }
-
-  if ((interestTerms.length || behaviorTerms.length) && !resolvedInterests.length && !resolvedBehaviors.length) {
-    throw buildStageErrorWithDetails(
-      'Ad set creation',
-      'No valid selected interests or behaviors remain for targeting. Resolve at least one selected targeting term before creating the Ad Set.',
-      {
-        unresolvedTerms: [
-          ...interestTerms.map((term) => String(term?.name || term || '').trim()),
-          ...behaviorTerms.map((term) => String(term?.name || term || '').trim())
-        ].filter(Boolean)
-      },
-      400
-    );
   }
 
   emitStage('location_resolution', 'start');
@@ -4527,7 +4451,6 @@ const createMetaAdStackFromCrud = async ({
       name: String(entry?.name || '').trim(),
       metaId: String(entry?.id || '').trim()
     })),
-    ...(unresolvedInterestWarning ? { warnings: [unresolvedInterestWarning] } : {}),
     ageMin: simpleTargeting.age_min,
     ageMax: simpleTargeting.age_max,
     gender: genders.length === 1 ? (genders[0] === 1 ? 'male' : 'female') : 'all',
@@ -4721,8 +4644,7 @@ const createMetaAdStackFromCrud = async ({
     mediaHash: creativeUpload?.mediaHash || '',
     videoId: creativeUpload?.videoId || '',
     destinationUrl: String(destinationUrl || '').trim() || `https://www.facebook.com/${resolvedPageId}`,
-    pageId: resolvedPageId,
-    ...(unresolvedInterestWarning ? { targetingWarnings: [unresolvedInterestWarning] } : {})
+    pageId: resolvedPageId
   };
 };
 

@@ -616,7 +616,6 @@ const continueCampaignMetaCreation = async ({
             gender: normalizedPayload.gender,
             interests: normalizedPayload.interests,
             behaviors: normalizedPayload.behaviors,
-            allowUnresolvedInterests: false,
             placement: {
                 publisherPlatforms: normalizedPayload.publisherPlatforms,
                 facebookPositions: normalizedPayload.facebookPositions,
@@ -2032,7 +2031,6 @@ exports.publishCampaign = async (req, res) => {
         campaign.lifecycleStatus = 'publishing';
         campaign.deliveryStatus = 'publishing';
 
-        let targetingWarnings = [];
         if (!campaign.metaAdId) {
             let metaCampaign = null;
             try {
@@ -2080,7 +2078,6 @@ exports.publishCampaign = async (req, res) => {
                     gender: campaign.gender,
                     interests: campaign.interests,
                     behaviors: campaign.behaviors,
-                    allowUnresolvedInterests: req.body?.allowUnresolvedInterests === true,
                     targetingLocations: campaign.targetingLocations,
                     primaryText: campaign.primaryText,
                     headline: campaign.headline,
@@ -2130,21 +2127,16 @@ exports.publishCampaign = async (req, res) => {
                 campaign.metaImageHash = metaCampaign.imageHash;
                 campaign.metaVideoId = metaCampaign.videoId || '';
                 campaign.metaResponse = metaCampaign;
-                targetingWarnings = Array.isArray(metaCampaign.targetingWarnings) ? metaCampaign.targetingWarnings : [];
             }
         }
 
         try {
-            const resumedMetaCampaign = await metaAdsService.resumeCampaign({
+            campaign.metaResponse = await metaAdsService.resumeCampaign({
                 userId: req.user.id,
                 campaignId: campaign.metaCampaignId,
                 adSetId: campaign.metaAdSetId,
                 adId: campaign.metaAdId
             });
-            campaign.metaResponse = {
-                ...(resumedMetaCampaign && typeof resumedMetaCampaign === 'object' ? resumedMetaCampaign : {}),
-                ...(targetingWarnings.length ? { targetingWarnings } : {})
-            };
         } catch (metaError) {
             campaign.status = 'draft';
             campaign.lifecycleStatus = 'rejected';
