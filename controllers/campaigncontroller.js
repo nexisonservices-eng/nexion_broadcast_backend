@@ -183,6 +183,23 @@ const buildDraftFields = (req, payload = {}, existing = null) => {
         : String(payload.targeting || existing?.targeting || '').trim();
     const startTime = payload.startTime || payload.startDate || existing?.startDate || new Date();
     const startDate = new Date(startTime);
+    const hasEndDate = Object.prototype.hasOwnProperty.call(payload, 'endTime') || Object.prototype.hasOwnProperty.call(payload, 'endDate') || Object.prototype.hasOwnProperty.call(payload.deliveryPolicy || {}, 'endDate');
+    const rawEndDate = Object.prototype.hasOwnProperty.call(payload, 'endTime')
+        ? payload.endTime
+        : Object.prototype.hasOwnProperty.call(payload, 'endDate')
+            ? payload.endDate
+            : payload.deliveryPolicy?.endDate;
+    const endDate = hasEndDate && rawEndDate ? new Date(rawEndDate) : hasEndDate ? null : (existing?.endDate || null);
+    if (hasEndDate && endDate && Number.isNaN(endDate.getTime())) {
+        const error = new Error('Valid end date is required');
+        error.status = 400;
+        throw error;
+    }
+    if (endDate && !Number.isNaN(startDate.getTime()) && endDate <= startDate) {
+        const error = new Error('End date must be after start date');
+        error.status = 400;
+        throw error;
+    }
 
     return {
         name,
@@ -193,7 +210,7 @@ const buildDraftFields = (req, payload = {}, existing = null) => {
         reviewStatus: 'not_submitted',
         deliveryStatus: 'not_published',
         startDate: Number.isNaN(startDate.getTime()) ? new Date() : startDate,
-        endDate: payload.endTime ? new Date(payload.endTime) : (existing?.endDate || null),
+        endDate,
         targeting,
         ageMin: Number(payload.ageMin || existing?.ageMin || 18),
         ageMax: Number(payload.ageMax || existing?.ageMax || 65),

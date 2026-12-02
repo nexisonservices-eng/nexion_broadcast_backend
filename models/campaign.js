@@ -137,8 +137,7 @@ const campaignSchema = new mongoose.Schema({
     },
     targeting: {
         type: String,
-        trim: true,
-        maxlength: [500, 'Targeting description cannot exceed 500 characters']
+        trim: true
     },
     // Per-campaign audience snapshot for Super Admin review. Existing
     // targeting fields remain the source used by the campaign creation flow.

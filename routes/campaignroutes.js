@@ -131,7 +131,7 @@ const campaignValidation = [
         .toDate(),
     
     body('endDate')
-        .optional()
+        .optional({ nullable: true, checkFalsy: true })
         .isISO8601().withMessage('Valid end date is required')
         .toDate()
         .custom((value, { req }) => {
@@ -143,7 +143,6 @@ const campaignValidation = [
     
     body('targeting')
         .optional()
-        .isLength({ max: 500 }).withMessage('Targeting cannot exceed 500 characters')
         .trim(),
     
     body('spent')
