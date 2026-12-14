@@ -334,6 +334,18 @@ router.get('/leads', auth, async (req, res) => {
   }
 });
 
+router.get('/lead-forms', auth, async (req, res) => {
+  try {
+    const forms = await metaAdsService.getLeadForms({
+      userId: req.user.id,
+      pageId: String(req.query.pageId || '').trim()
+    });
+    res.json({ success: true, forms });
+  } catch (error) {
+    res.status(error.status || 500).json({ success: false, error: error.message, details: error.details || null });
+  }
+});
+
 router.get('/diagnostics', auth, async (req, res) => {
   try {
     const diagnostics = await metaAdsService.getConnectionDiagnostics({ userId: req.user.id });

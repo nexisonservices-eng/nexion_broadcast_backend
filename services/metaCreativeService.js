@@ -288,12 +288,15 @@ const uploadCreativeAsset = async ({
 
 const createCreative = async ({
   campaignName,
+  objective,
   creative,
   creativeUpload,
   configuredPageId,
   pageAccessToken,
   instagramActorId,
   destinationUrl,
+  conversionLocation,
+  leadGenFormId,
   sanitizedWhatsappNumber,
   adAccountId,
   accessToken,
@@ -305,6 +308,8 @@ const createCreative = async ({
   logMetaRequest,
   waitForRetry = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 }) => {
+  const normalizedObjective = String(objective || '').trim().toLowerCase();
+  const isInstantFormLead = ['leads', 'outcome_leads'].includes(normalizedObjective) && String(conversionLocation || '').trim().toLowerCase() === 'instant_form';
   const requestedCtaType = String(creative?.callToAction || 'WHATSAPP_MESSAGE').trim();
   const effectiveCtaType =
     requestedCtaType === 'WHATSAPP_MESSAGE' && !sanitizedWhatsappNumber
@@ -312,7 +317,11 @@ const createCreative = async ({
       : requestedCtaType;
 
   const callToActionValue =
-    effectiveCtaType === 'WHATSAPP_MESSAGE'
+    isInstantFormLead
+      ? {
+          lead_gen_form_id: String(leadGenFormId || '').trim()
+        }
+      : effectiveCtaType === 'WHATSAPP_MESSAGE'
       ? {
           app_destination: 'WHATSAPP',
           link: destinationUrl,
@@ -340,18 +349,18 @@ const createCreative = async ({
       message: creative?.primaryText || campaignName || 'Learn more',
       title: creative?.headline || campaignName,
       call_to_action: {
-        type: effectiveCtaType,
+        type: isInstantFormLead ? 'LEARN_MORE' : effectiveCtaType,
         value: callToActionValue
       }
     };
   } else {
     objectStorySpec.link_data = {
-      link: destinationUrl,
+      link: isInstantFormLead ? 'https://fb.me/' : destinationUrl,
       message: creative?.primaryText || campaignName || 'Learn more',
       name: creative?.headline || campaignName,
       description: creative?.description || '',
       call_to_action: {
-        type: effectiveCtaType,
+        type: isInstantFormLead ? 'LEARN_MORE' : effectiveCtaType,
         value: callToActionValue
       }
     };

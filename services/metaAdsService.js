@@ -1918,6 +1918,74 @@ const getSetupBundle = async ({ userId } = {}) => {
   return fallback;
 };
 
+const getPageAccessTokenForPage = async ({ accessToken, apiVersion, pageId } = {}) => {
+  const requestedPageId = String(pageId || '').trim();
+  if (!requestedPageId) {
+    const error = new Error('A Facebook Page is required for this Meta request.');
+    error.status = 400;
+    throw error;
+  }
+  if (!String(accessToken || '').trim()) {
+    const error = new Error('A Meta user access token is required to resolve the selected Facebook Page access token.');
+    error.status = 400;
+    throw error;
+  }
+
+  const pagesResponse = await graphRequest({
+    path: 'me/accounts',
+    params: { fields: 'id,name,access_token', limit: 100 },
+    accessToken,
+    apiVersion
+  });
+  const page = (Array.isArray(pagesResponse?.data) ? pagesResponse.data : [])
+    .find((candidate) => String(candidate?.id || '').trim() === requestedPageId);
+  if (!page?.id) {
+    const error = new Error('The selected Facebook Page is not available to the connected Meta account.');
+    error.status = 400;
+    throw error;
+  }
+
+  const pageAccessToken = String(page.access_token || '').trim();
+  if (!pageAccessToken) {
+    const error = new Error('A Page access token for the selected Facebook Page is required before publishing.');
+    error.status = 400;
+    throw error;
+  }
+  return pageAccessToken;
+};
+
+const getLeadForms = async ({ userId, pageId = '' } = {}) => {
+  const accessContext = await getAccessContextForUser(userId);
+  const requestedPageId = String(pageId || accessContext?.connection?.selectedPageId || '').trim();
+  if (!requestedPageId) {
+    const error = new Error('A Facebook Page is required to load lead forms.');
+    error.status = 400;
+    throw error;
+  }
+
+  if (shouldUseMockMode()) {
+    return [{ id: 'mock-lead-form', name: 'Mock Lead Form' }];
+  }
+
+  const pageAccessToken = await getPageAccessTokenForPage({
+    accessToken: accessContext.accessToken,
+    apiVersion: accessContext.apiVersion,
+    pageId: requestedPageId
+  });
+
+  const response = await graphRequest({
+    path: `${requestedPageId}/leadgen_forms`,
+    params: { fields: 'id,name,created_time', limit: 100 },
+    accessToken: pageAccessToken,
+    apiVersion: accessContext.apiVersion
+  });
+  return (Array.isArray(response?.data) ? response.data : []).map((form) => ({
+    id: String(form?.id || '').trim(),
+    name: String(form?.name || '').trim(),
+    created_time: form?.created_time || null
+  })).filter((form) => form.id);
+};
+
 const getPageLeads = async ({ userId, formId = '', limit = 25, fetchAll = false } = {}) => {
   const accessContext = await getAccessContextForUser(userId);
   const selectedPageId = String(accessContext?.connection?.selectedPageId || '').trim();
@@ -3551,6 +3619,7 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
   try {
     createdCreative = await metaCreativeService.createCreative({
       campaignName: campaign.campaignName,
+      objective: campaign.objective,
       creative: campaign.creative,
       creativeUpload,
       configuredPageId,
@@ -3970,6 +4039,8 @@ const createMetaAdStackFromCrud = async ({
   headline,
   description,
   destinationUrl,
+  conversionLocation,
+  leadGenFormId,
   callToAction,
   optimizationGoal,
   bidStrategy,
@@ -4042,6 +4113,24 @@ const createMetaAdStackFromCrud = async ({
     decryptMetaToken(accessContext.connection?.selectedPageAccessToken || '') || ''
   ).trim();
   const normalizedStatus = String(status || '').trim().toUpperCase() === 'ACTIVE' ? 'ACTIVE' : 'PAUSED';
+  const normalizedObjective = String(objective || '').trim().toLowerCase();
+  const isInstantFormLead = ['leads', 'outcome_leads'].includes(normalizedObjective) && String(conversionLocation || '').trim().toLowerCase() === 'instant_form';
+  let instantFormPageAccessToken = '';
+  if (isInstantFormLead) {
+    const normalizedLeadGenFormId = String(leadGenFormId || '').trim();
+    if (!normalizedLeadGenFormId) {
+      throw buildStageErrorWithDetails('Campaign validation', 'A Facebook Lead Form is required for Instant Form Leads campaigns.', { resolvedPageId }, 400);
+    }
+    instantFormPageAccessToken = await getPageAccessTokenForPage({
+      accessToken: resolvedAccessToken,
+      apiVersion: accessContext.apiVersion,
+      pageId: resolvedPageId
+    });
+    const forms = await getLeadForms({ userId, pageId: resolvedPageId });
+    if (!forms.some((form) => String(form?.id || '').trim() === normalizedLeadGenFormId)) {
+      throw buildStageErrorWithDetails('Campaign validation', 'The selected Facebook Lead Form is not associated with the selected Facebook Page.', { resolvedPageId, leadGenFormId: normalizedLeadGenFormId }, 400);
+    }
+  }
   const resolvedOptimizationGoal = normalizeOptimizationGoalForCrudObjective(objective, optimizationGoal);
   const genders = [];
   const partialData = {};
@@ -4307,7 +4396,7 @@ const createMetaAdStackFromCrud = async ({
     campaign_id: partialData.metaCampaignId,
     ...(resolvedLifetimeBudget > 0 ? { lifetime_budget: Math.max(1, Math.round(resolvedLifetimeBudget * 100)) } : { daily_budget: Math.max(1, Math.round(resolvedDailyBudget * 100)) }),
     billing_event: 'IMPRESSIONS',
-    optimization_goal: resolvedOptimizationGoal,
+    optimization_goal: isInstantFormLead ? 'LEAD_GENERATION' : resolvedOptimizationGoal,
     bid_strategy: String(bidStrategy || env.bidStrategy || 'LOWEST_COST_WITHOUT_CAP').trim().toUpperCase(),
     targeting: simpleTargeting,
     status: normalizedStatus,
@@ -4315,7 +4404,6 @@ const createMetaAdStackFromCrud = async ({
     ...(endDate ? { end_time: normalizeMetaScheduleTime(endDate, 'end') } : {})
   };
 
-  const normalizedObjective = String(objective || '').trim().toLowerCase();
   if (normalizedObjective === 'awareness') {
     adSetPayload.optimization_goal = 'REACH';
     adSetPayload.bid_strategy = 'LOWEST_COST_WITHOUT_CAP';
@@ -4331,7 +4419,10 @@ const createMetaAdStackFromCrud = async ({
       }
     }
 
-    if (/^https?:\/\//i.test(String(destinationUrl || ''))) {
+    if (isInstantFormLead) {
+      adSetPayload.destination_type = 'ON_AD';
+      adSetPayload.promoted_object = { page_id: resolvedPageId };
+    } else if (/^https?:\/\//i.test(String(destinationUrl || ''))) {
       adSetPayload.promoted_object = { page_id: resolvedPageId };
     }
   }
@@ -4346,7 +4437,7 @@ const createMetaAdStackFromCrud = async ({
       method: 'POST',
       path: adSetPath,
       data: adSetPayload,
-      accessToken: resolvedAccessToken,
+      accessToken: isInstantFormLead ? instantFormPageAccessToken : resolvedAccessToken,
       returnResponse: true
     });
     logMetaRequest?.({
@@ -4392,6 +4483,7 @@ const createMetaAdStackFromCrud = async ({
   try {
     createdCreative = await metaCreativeService.createCreative({
       campaignName: String(campaignName || 'Campaign').trim(),
+      objective,
       creative: {
         primaryText: String(primaryText || campaignName || '').trim(),
         headline: String(headline || campaignName || '').trim(),
@@ -4401,15 +4493,19 @@ const createMetaAdStackFromCrud = async ({
       },
       creativeUpload,
       configuredPageId: resolvedPageId,
-      pageAccessToken: resolvedPageAccessToken || resolvedAccessToken,
+      conversionLocation,
+      leadGenFormId,
+      pageAccessToken: isInstantFormLead ? instantFormPageAccessToken : (resolvedPageAccessToken || resolvedAccessToken),
       instagramActorId: configuredInstagramActorId || undefined,
       destinationUrl:
-        normalizedObjective === 'awareness'
+        isInstantFormLead
+          ? `https://www.facebook.com/${resolvedPageId}`
+          : normalizedObjective === 'awareness'
           ? `https://www.facebook.com/${resolvedPageId}`
           : (String(destinationUrl || '').trim() || `https://www.facebook.com/${resolvedPageId}`),
       sanitizedWhatsappNumber: '',
       adAccountId: resolvedAdAccountId,
-      accessToken: resolvedAccessToken,
+      accessToken: isInstantFormLead ? instantFormPageAccessToken : resolvedAccessToken,
       graphRequest,
       buildAdAccountPath,
       buildStageErrorWithDetails,
@@ -5662,6 +5758,7 @@ module.exports = {
   getConnectionDiagnostics,
   getAdPreviews,
   searchMetaLocations,
+  getLeadForms,
   getPageLeads,
   getAdAccountBillingSummary,
   verifyMetaAdsManagementPermission,

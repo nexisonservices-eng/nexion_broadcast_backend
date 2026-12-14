@@ -50,6 +50,16 @@ const campaignSchema = new mongoose.Schema({
         },
         default: 'awareness'
     },
+    conversionLocation: {
+        type: String,
+        enum: ['website', 'instant_form'],
+        default: 'website'
+    },
+    leadGenFormId: {
+        type: String,
+        trim: true,
+        default: ''
+    },
     status: {
         type: String,
         enum: {
