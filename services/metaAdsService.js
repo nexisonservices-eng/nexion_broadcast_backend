@@ -3404,6 +3404,8 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
 
   const objective = campaign.objective || 'OUTCOME_LEADS';
   const deliveryObjective = objective;
+  const isInstantFormLead = ['OUTCOME_LEADS', 'LEADS'].includes(String(objective || '').trim().toUpperCase()) &&
+    String(campaign?.conversionLocation || '').trim().toLowerCase() === 'instant_form';
   const requestedPageId = campaign.configuredPageId || accessContext.connection?.selectedPageId;
   if (!requestedPageId) {
     throw buildStageErrorWithDetails(
@@ -3418,6 +3420,15 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
     accessToken: resolvedAccessToken
   });
   const configuredPageId = creativePageContext.pageId;
+  const selectedLeadGenFormId = String(campaign?.leadGenFormId || '').trim();
+  if (isInstantFormLead && !selectedLeadGenFormId) {
+    throw buildStageErrorWithDetails(
+      'Campaign validation',
+      'A Facebook Lead Form is required for Instant Form Leads campaigns.',
+      { resolvedPageId: configuredPageId },
+      400
+    );
+  }
   const configuredPageAccessToken = String(
     creativePageContext.pageAccessToken ||
       accessContext.connection?.selectedPageAccessToken ||
@@ -3443,11 +3454,13 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
   const resolvedDestinationUrl = String(campaign?.metaOverrides?.destinationUrl || destinationUrl).trim();
   const targeting = buildTargeting(campaign.targeting);
   const placement = buildPlacement(campaign.placement, campaign.platform);
-  const promotedObject = buildPromotedObject({
-    objective,
-    destinationUrl: resolvedDestinationUrl,
-    pageId: configuredPageId
-  });
+  const promotedObject = isInstantFormLead
+    ? null
+    : buildPromotedObject({
+        objective,
+        destinationUrl: resolvedDestinationUrl,
+        pageId: configuredPageId
+      });
   const rawDailyBudget = Number(campaign?.budget?.dailyBudget || 0);
   const rawLifetimeBudget = Number(campaign?.budget?.lifetimeBudget || 0);
   const hasDailyBudget = Number.isFinite(rawDailyBudget) && rawDailyBudget > 0;
@@ -3502,19 +3515,26 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
     campaign_id: createdCampaign.id,
     ...(useLifetimeBudget ? { lifetime_budget: budgetInMinorUnit } : { daily_budget: budgetInMinorUnit }),
     billing_event: 'IMPRESSIONS',
-    optimization_goal:
-      campaign?.metaOverrides?.optimizationGoal ||
-      (objective === 'OUTCOME_TRAFFIC'
-        ? 'LINK_CLICKS'
-        : objective === 'OUTCOME_ENGAGEMENT'
-          ? 'REACH'
-          : 'LINK_CLICKS'),
+    optimization_goal: isInstantFormLead
+      ? 'LEAD_GENERATION'
+      : campaign?.metaOverrides?.optimizationGoal ||
+        (objective === 'OUTCOME_TRAFFIC'
+          ? 'LINK_CLICKS'
+          : objective === 'OUTCOME_ENGAGEMENT'
+            ? 'REACH'
+            : 'LINK_CLICKS'),
     bid_strategy: campaign?.metaOverrides?.bidStrategy || env.bidStrategy || 'LOWEST_COST_WITH_BID_CAP',
     bid_amount: Number.isFinite(env.bidAmount) && env.bidAmount > 0 ? env.bidAmount : 5000,
     targeting,
     status: initialDeliveryStatus,
     start_time: startTime,
     end_time: endTime,
+    ...(isInstantFormLead
+      ? {
+          destination_type: 'ON_AD',
+          promoted_object: { page_id: configuredPageId }
+        }
+      : {}),
     ...placement
   };
 
@@ -3522,41 +3542,43 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
 
   let createdAdSet;
   try {
-    const adSetPayloadVariants = [
-      {
-        ...adSetPayload,
-        bid_strategy: 'LOWEST_COST_WITHOUT_CAP',
-        bid_amount: undefined,
-        promoted_object: promotedObject || undefined
-      },
-      {
-        ...adSetPayload,
-        bid_strategy: 'LOWEST_COST_WITH_BID_CAP',
-        bid_amount: Number.isFinite(env.bidAmount) && env.bidAmount > 0 ? env.bidAmount : 5000,
-        promoted_object: promotedObject || undefined
-      },
-      {
-        ...adSetPayload,
-        optimization_goal: 'REACH',
-        bid_strategy: 'LOWEST_COST_WITHOUT_CAP',
-        bid_amount: undefined,
-        promoted_object: undefined
-      },
-      {
-        name: `${campaign.campaignName} - Ad Set`,
-        campaign_id: createdCampaign.id,
-        ...(useLifetimeBudget ? { lifetime_budget: budgetInMinorUnit } : { daily_budget: budgetInMinorUnit }),
-        billing_event: 'IMPRESSIONS',
-        optimization_goal: 'REACH',
-        bid_strategy: 'LOWEST_COST_WITH_BID_CAP',
-        bid_amount: Number.isFinite(env.bidAmount) && env.bidAmount > 0 ? env.bidAmount : 5000,
-        targeting,
-        status: initialDeliveryStatus,
-        start_time: startTime,
-        end_time: endTime,
-        promoted_object: promotedObject || undefined
-      }
-    ].map((payload) => {
+    const adSetPayloadVariants = (isInstantFormLead
+      ? [adSetPayload]
+      : [
+          {
+            ...adSetPayload,
+            bid_strategy: 'LOWEST_COST_WITHOUT_CAP',
+            bid_amount: undefined,
+            promoted_object: promotedObject || undefined
+          },
+          {
+            ...adSetPayload,
+            bid_strategy: 'LOWEST_COST_WITH_BID_CAP',
+            bid_amount: Number.isFinite(env.bidAmount) && env.bidAmount > 0 ? env.bidAmount : 5000,
+            promoted_object: promotedObject || undefined
+          },
+          {
+            ...adSetPayload,
+            optimization_goal: 'REACH',
+            bid_strategy: 'LOWEST_COST_WITHOUT_CAP',
+            bid_amount: undefined,
+            promoted_object: undefined
+          },
+          {
+            name: `${campaign.campaignName} - Ad Set`,
+            campaign_id: createdCampaign.id,
+            ...(useLifetimeBudget ? { lifetime_budget: budgetInMinorUnit } : { daily_budget: budgetInMinorUnit }),
+            billing_event: 'IMPRESSIONS',
+            optimization_goal: 'REACH',
+            bid_strategy: 'LOWEST_COST_WITH_BID_CAP',
+            bid_amount: Number.isFinite(env.bidAmount) && env.bidAmount > 0 ? env.bidAmount : 5000,
+            targeting,
+            status: initialDeliveryStatus,
+            start_time: startTime,
+            end_time: endTime,
+            promoted_object: promotedObject || undefined
+          }
+        ]).map((payload) => {
       const cleaned = { ...payload };
       Object.keys(cleaned).forEach((key) => cleaned[key] === undefined && delete cleaned[key]);
       return cleaned;
@@ -3626,6 +3648,8 @@ const createFullAdStack = async ({ campaign, creativeUpload, userId, accessToken
       pageAccessToken: configuredPageAccessToken,
       instagramActorId,
       destinationUrl: resolvedDestinationUrl,
+      conversionLocation: campaign.conversionLocation,
+      leadGenFormId: selectedLeadGenFormId,
       sanitizedWhatsappNumber,
       adAccountId: effectiveAdAccountId,
       accessToken: resolvedAccessToken,
