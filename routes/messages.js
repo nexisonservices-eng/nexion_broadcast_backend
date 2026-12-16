@@ -107,6 +107,7 @@ const { resolveCompanyFolders } = require('../services/cloudinaryCompanyFolders'
 const { validateTemplateHeaderFile } = require('../utils/templateHeaderFileValidation');
 const { filterMessagesForConversation } = require('../utils/conversationMessageScope');
 const { prepareOutboundAttachmentFile } = require('../services/voiceNoteTranscoder');
+const whatsappOutboundApplicationService = require('../services/whatsappOutboundApplicationService');
 
 router.use(auth);
 router.use(
@@ -253,16 +254,20 @@ const isValidObjectId = (value = '') => /^[a-f\d]{24}$/i.test(String(value || ''
 const resolveReplyReferenceForOutboundSend = async ({
   userId,
   companyId,
+  phoneNumberId,
   conversationId,
   replyToMessageId,
   whatsappContextMessageId,
   isTenantWide = false
 }) => {
+  const normalizedPhoneNumberId = String(phoneNumberId || '').trim();
+  if (!companyId || !normalizedPhoneNumberId) return null;
   const normalizedReplyToMessageId = String(replyToMessageId || '').trim();
   if (normalizedReplyToMessageId && isValidObjectId(normalizedReplyToMessageId)) {
     const byScopeReply = await Message.findOne({
       _id: normalizedReplyToMessageId,
-      ...(companyId ? { companyId } : {}),
+      companyId,
+      phoneNumberId: normalizedPhoneNumberId,
       ...(String(conversationId || '').trim() ? { conversationId: String(conversationId || '').trim() } : {})
     })
       .select('_id whatsappMessageId')
@@ -275,7 +280,8 @@ const resolveReplyReferenceForOutboundSend = async ({
 
   return Message.findOne({
     whatsappMessageId: normalizedContextId,
-    ...(companyId ? { companyId } : {}),
+    companyId,
+    phoneNumberId: normalizedPhoneNumberId,
     ...(String(conversationId || '').trim() ? { conversationId: String(conversationId || '').trim() } : {})
   })
     .select('_id whatsappMessageId')
@@ -285,22 +291,25 @@ const resolveReplyReferenceForOutboundSend = async ({
 const resolveReactionTargetForOutboundSend = async ({
   userId,
   companyId,
+  phoneNumberId,
   conversationId,
   targetMessageId,
   targetWhatsAppMessageId,
   isTenantWide = false
 }) => {
+  const normalizedPhoneNumberId = String(phoneNumberId || '').trim();
+  if (!companyId || !normalizedPhoneNumberId) return null;
   const baseFilters = {
     conversationId,
+    companyId,
+    phoneNumberId: normalizedPhoneNumberId,
     ...(isTenantWide ? {} : { userId })
   };
 
   const normalizedTargetMessageId = String(targetMessageId || '').trim();
   if (normalizedTargetMessageId && isValidObjectId(normalizedTargetMessageId)) {
     const baseIdFilter = { ...baseFilters, _id: normalizedTargetMessageId };
-    const byScopeTarget = await Message.findOne(
-      companyId ? { ...baseIdFilter, companyId } : baseIdFilter
-    )
+    const byScopeTarget = await Message.findOne(baseIdFilter)
       .select('_id whatsappMessageId rawMessageType timestamp whatsappTimestamp createdAt')
       .lean();
     if (byScopeTarget) return byScopeTarget;
@@ -313,9 +322,7 @@ const resolveReactionTargetForOutboundSend = async ({
     ...baseFilters,
     whatsappMessageId: normalizedTargetWhatsAppMessageId
   };
-  return Message.findOne(
-    companyId ? { ...baseWhatsAppFilter, companyId } : baseWhatsAppFilter
-  )
+  return Message.findOne(baseWhatsAppFilter)
     .select('_id whatsappMessageId rawMessageType timestamp whatsappTimestamp createdAt')
     .lean();
 };
@@ -815,6 +822,25 @@ const buildScopedMessageFilters = (req, extra = {}, options = {}) => {
   return filters;
 };
 
+const buildHumanOutboundContext = (req, conversation) => ({
+  userId: req?.user?.id,
+  companyId: req?.user?.companyId || req?.companyId,
+  conversationId: conversation?._id,
+  conversation,
+  publishAutomationUpdate: (payload) => {
+    const sendToUser = req?.app?.locals?.sendToUser;
+    if (typeof sendToUser === 'function') {
+      sendToUser(String(req?.user?.id || '').trim(), payload);
+    }
+  }
+});
+
+const ensureHumanTakeoverForOutbound = ({ req, conversation, stateService } = {}) =>
+  whatsappOutboundApplicationService.prepareHumanOutbound({
+    context: buildHumanOutboundContext(req, conversation),
+    ...(stateService ? { stateService } : {})
+  });
+
 router.post(
   '/send',
   sendMessageRateLimit,
@@ -929,9 +955,12 @@ router.post(
         });
       }
 
+      await ensureHumanTakeoverForOutbound({ req, conversation });
+
       const replyReference = await resolveReplyReferenceForOutboundSend({
         userId: req.user.id,
         companyId: messageCompanyId,
+        phoneNumberId: req.whatsappCredentials?.phoneNumberId,
         conversationId: conversation._id,
         replyToMessageId,
         whatsappContextMessageId,
@@ -949,23 +978,27 @@ router.post(
         : normalizedText;
 
       const sendResult = hasMediaPayload
-        ? await whatsappService.sendMediaMessage(
-            normalizedTo,
-            normalizedMediaType,
-            normalizedMediaUrl,
-            normalizedText,
-            req.whatsappCredentials,
-            {
+        ? await whatsappOutboundApplicationService.sendMediaMessage({
+            context: buildHumanOutboundContext(req, conversation),
+            to: normalizedTo,
+            mediaType: normalizedMediaType,
+            mediaUrl: normalizedMediaUrl,
+            caption: normalizedText,
+            credentials: req.whatsappCredentials,
+            takeoverPrepared: true,
+            options: {
               whatsappContextMessageId: resolvedReplyContextMessageId,
               allowLinkFallback: true
             }
-          )
-        : await whatsappService.sendTextMessage(
-            normalizedTo,
-            normalizedText,
-            req.whatsappCredentials,
-            { whatsappContextMessageId: resolvedReplyContextMessageId }
-          );
+          })
+        : await whatsappOutboundApplicationService.sendTextMessage({
+            context: buildHumanOutboundContext(req, conversation),
+            to: normalizedTo,
+            text: normalizedText,
+            credentials: req.whatsappCredentials,
+            takeoverPrepared: true,
+            options: { whatsappContextMessageId: resolvedReplyContextMessageId }
+          });
 
       if (!sendResult.success) {
         return res.status(400).json({
@@ -988,6 +1021,7 @@ router.post(
         text: messageText,
         ...(hasMediaPayload ? { mediaUrl: normalizedMediaUrl, mediaType: normalizedMessageType, mediaCaption: normalizedText || undefined } : {}),
         whatsappMessageId,
+        phoneNumberId: String(req.whatsappCredentials?.phoneNumberId || '').trim() || undefined,
         whatsappContextMessageId: resolvedReplyContextMessageId || undefined,
         replyTo: replyReference?._id || undefined,
         status: 'sent',
@@ -1170,6 +1204,7 @@ router.post(
       const reactionTarget = await resolveReactionTargetForOutboundSend({
         userId: req.user.id,
         companyId: messageCompanyId,
+        phoneNumberId: req.whatsappCredentials?.phoneNumberId,
         conversationId: conversation._id,
         targetMessageId,
         targetWhatsAppMessageId,
@@ -1208,13 +1243,17 @@ router.post(
         });
       }
 
+      await ensureHumanTakeoverForOutbound({ req, conversation });
+
       const normalizedEmoji = String(emoji || '').trim();
-      const sendResult = await whatsappService.sendReactionMessage(
+      const sendResult = await whatsappOutboundApplicationService.sendReactionMessage({
+        context: buildHumanOutboundContext(req, conversation),
         to,
-        reactionTarget.whatsappMessageId,
-        normalizedEmoji,
-        req.whatsappCredentials
-      );
+        targetMessageId: reactionTarget.whatsappMessageId,
+        emoji: normalizedEmoji,
+        credentials: req.whatsappCredentials,
+        takeoverPrepared: true
+      });
 
       if (!sendResult.success) {
         return res.status(400).json({
@@ -1239,6 +1278,7 @@ router.post(
         reactionEmoji: normalizedEmoji || undefined,
         whatsappContextMessageId: reactionTarget.whatsappMessageId,
         whatsappMessageId,
+        phoneNumberId: String(req.whatsappCredentials?.phoneNumberId || '').trim() || undefined,
         status: 'sent',
         timestamp: threadTimestamp
       });
@@ -1365,6 +1405,8 @@ router.post(
         });
       }
 
+      await ensureHumanTakeoverForOutbound({ req, conversation });
+
       const templateRecord = isValidObjectId(req.user.id)
         ? await Template.findOne({
             userId: req.user.id,
@@ -1429,15 +1471,17 @@ router.post(
         });
       }
 
-      const result = await whatsappService.sendTemplateMessage(
+      const result = await whatsappOutboundApplicationService.sendTemplateMessage({
+        context: buildHumanOutboundContext(req, conversation),
         to,
         templateName,
-        language || 'en_US',
-        normalizedVariables,
-        req.whatsappCredentials,
-        true,
-        normalizedComponents
-      );
+        language: language || 'en_US',
+        variables: normalizedVariables,
+        credentials: req.whatsappCredentials,
+        includeNamespace: true,
+        components: normalizedComponents,
+        takeoverPrepared: true
+      });
 
       if (!result.success) {
         await cleanupCreatedTemplateOutreachTarget(outreachTarget);
@@ -1482,6 +1526,7 @@ router.post(
         text: previewText,
         ...(templateImageUrl ? { mediaType: 'image', mediaUrl: templateImageUrl } : {}),
         whatsappMessageId,
+        phoneNumberId: String(req.whatsappCredentials?.phoneNumberId || '').trim() || undefined,
         status: 'sent',
         timestamp: messageTimestamp
       });
@@ -1679,12 +1724,15 @@ router.post(
         });
       }
 
+      await ensureHumanTakeoverForOutbound({ req, conversation });
+
       const storageUsername = resolveAttachmentUsername(req);
       const normalizedCaption = String(caption || '').trim();
       const messageCompanyId = conversation.companyId || req.companyId || null;
       const replyReference = await resolveReplyReferenceForOutboundSend({
         userId: req.user.id,
         companyId: messageCompanyId,
+        phoneNumberId: req.whatsappCredentials?.phoneNumberId,
         conversationId: conversation._id,
         replyToMessageId,
         whatsappContextMessageId,
@@ -1735,7 +1783,7 @@ router.post(
           : normalizedFileCategory === 'audio'
             ? 'audio'
             : 'document';
-      const mediaUploadResult = await whatsappService.uploadMediaAsset(
+      const mediaUploadResult = await whatsappOutboundApplicationService.uploadMediaAsset(
         outboundFile,
         req.whatsappCredentials,
         {
@@ -1782,13 +1830,15 @@ router.post(
         }
       }
 
-      const sendResult = await whatsappService.sendMediaMessage(
+      const sendResult = await whatsappOutboundApplicationService.sendMediaMessage({
+        context: buildHumanOutboundContext(req, conversation),
         to,
         mediaType,
-        attachment.secureUrl,
-        normalizedCaption,
-        req.whatsappCredentials,
-        {
+        mediaUrl: attachment.secureUrl,
+        caption: normalizedCaption,
+        credentials: req.whatsappCredentials,
+        takeoverPrepared: true,
+        options: {
           whatsappContextMessageId: resolvedReplyContextMessageId,
           fileName: mediaType === 'document' ? attachment?.originalFileName : '',
           mediaId: uploadedMetaMediaId,
@@ -1802,7 +1852,7 @@ router.post(
             meta: mediaUploadResult?.data || null
           }
         }
-      );
+      });
 
       if (!sendResult.success) {
         try {
@@ -1841,6 +1891,7 @@ router.post(
         replyTo: replyReference?._id || undefined,
         whatsappContextMessageId: resolvedReplyContextMessageId || undefined,
         whatsappMessageId,
+        phoneNumberId: String(req.whatsappCredentials?.phoneNumberId || '').trim() || undefined,
         status: 'sent',
         timestamp: messageTimestamp
       });
@@ -2421,5 +2472,7 @@ router.get('/:conversationId', threadReadRateLimit, async (req, res) => {
     });
   }
 });
+
+router.ensureHumanTakeoverForOutbound = ensureHumanTakeoverForOutbound;
 
 module.exports = router;

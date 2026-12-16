@@ -36,6 +36,8 @@ const { ContactDocument } = require('./models/ContactDocument');
 const WhatsAppConsentLog = require('./models/WhatsAppConsentLog');
 const ConsentExportJob = require('./models/ConsentExportJob');
 const CsvImportJob = require('./models/CsvImportJob');
+const InboundWebhookEvent = require('./models/InboundWebhookEvent');
+const NexaAssistGlobalSetting = require('./models/NexaAssistGlobalSetting');
 
 // Middleware / config / helpers
 const auth = require('./middleware/auth');
@@ -80,6 +82,7 @@ const superAdminCustomerTargetingRoutes = require('./routes/superAdminCustomerTa
 const usageRoutes = require('./routes/usage');
 const internalCleanupRoutes = require('./routes/internalCleanup');
 const internalIvrRoutes = require('./routes/internalIvr');
+const nexaAssistSettingsRoutes = require('./routes/nexaAssistSettings');
 const { registerWhatsAppWebhookRoutes } = require('./routes/whatsappWebhookRoutes');
 const { registerLegacyCoreRoutes } = require('./routes/legacyCoreRoutes');
 const { createWebSocketHub } = require('./realtime/websocketHub');
@@ -281,6 +284,7 @@ app.use('/api/super-admin/customer-targeting', superAdminCustomerTargetingRoutes
 app.use('/api/usage', usageRoutes);
 app.use('/internal/cleanup', internalCleanupRoutes);
 app.use('/internal/ivr', internalIvrRoutes);
+app.use('/api/nexa-assist', nexaAssistSettingsRoutes);
 
 // Compatibility endpoints used by older frontend modules when legacy core routes are disabled.
 app.get('/api/version', (req, res) => {
@@ -611,7 +615,9 @@ server.listen(PORT, async () => {
       ContactDocument.syncIndexes(),
       WhatsAppConsentLog.syncIndexes(),
       ConsentExportJob.syncIndexes(),
-      CsvImportJob.syncIndexes()
+      CsvImportJob.syncIndexes(),
+      InboundWebhookEvent.syncIndexes(),
+      NexaAssistGlobalSetting.syncIndexes()
     ]);
     console.log('MongoDB indexes checked for all configured models.');
   } catch (indexError) {

@@ -1461,6 +1461,25 @@ class BroadcastService {
     return null;
   }
 
+  resolveTrustedBroadcastPhoneNumberId(broadcast, credentials) {
+    const phoneNumberId = String(credentials?.phoneNumberId || credentials?.whatsappId || '').trim();
+    if (!phoneNumberId) return '';
+
+    const snapshotPhoneNumberId = String(
+      broadcast?.credentialsSnapshot?.phoneNumberId ||
+      broadcast?.credentialsSnapshot?.whatsappId ||
+      ''
+    ).trim();
+    if (snapshotPhoneNumberId === phoneNumberId) return phoneNumberId;
+
+    const credentialSource = String(credentials?.credentialSource || '').trim().toLowerCase();
+    if (credentialSource.includes('admin_user_credentials')) return phoneNumberId;
+
+    // Global environment credentials are not sufficient proof of tenant/account
+    // ownership for a broadcast, so leave the Message field unset.
+    return '';
+  }
+
   async resolveTemplatePreviewTextFromMeta(
     templateName,
     language,
@@ -2783,6 +2802,10 @@ class BroadcastService {
       const broadcastSenderMeta = await this.resolveBroadcastSenderMeta({
         broadcast,
       });
+      const trustedBroadcastPhoneNumberId = this.resolveTrustedBroadcastPhoneNumberId(
+        broadcast,
+        resolvedCredentials
+      );
 
       console.log("🔍 Broadcast data being processed:", {
         _id: broadcast._id,
@@ -3304,6 +3327,7 @@ class BroadcastService {
                       broadcastSenderMeta,
                       templateInboxMediaUrl,
                       templateInboxMediaMetadata,
+                      trustedBroadcastPhoneNumberId,
                     );
 
                     if (
@@ -3361,6 +3385,7 @@ class BroadcastService {
                   broadcastSenderMeta,
                   templateInboxMediaUrl,
                   templateInboxMediaMetadata,
+                  trustedBroadcastPhoneNumberId,
                 );
 
                 if (
@@ -3560,6 +3585,7 @@ class BroadcastService {
     senderMeta = null,
     mediaUrl = "",
     mediaMetadata = {},
+    phoneNumberId = "",
   ) {
     try {
       const whatsappMessageId = whatsappResponse?.messages?.[0]?.id;
@@ -3734,6 +3760,7 @@ class BroadcastService {
         sentAt: new Date(),
         ...(broadcastDispatchKey ? { broadcastDispatchKey } : {}),
         ...(broadcastId ? { broadcastId } : {}),
+        phoneNumberId: String(phoneNumberId || '').trim() || undefined,
       });
 
       const conversationId = String(conversation?._id || "").trim();
@@ -3899,20 +3926,49 @@ class BroadcastService {
   }) {
     const dispatchQuery = broadcastDispatchKey
       ? { broadcastDispatchKey }
-      : whatsappMessageId
-        ? { whatsappMessageId }
-        : null;
+      : null;
 
     if (!dispatchQuery) {
       return {
         success: false,
-        error: "Missing dispatch key or whatsapp message id",
+        error: whatsappMessageId
+          ? "A trusted broadcast dispatch key is required for repair"
+          : "Missing dispatch key or whatsapp message id",
       };
     }
 
     const dispatch = await BroadcastDispatch.findOne(dispatchQuery);
     if (!dispatch) {
       return { success: false, error: "Dispatch not found" };
+    }
+
+    const broadcast = await Broadcast.findById(dispatch.broadcastId).lean();
+    if (!broadcast) {
+      return { success: false, error: "Broadcast not found for repair" };
+    }
+
+    const dispatchCompanyId = String(dispatch.companyId || "").trim();
+    const broadcastCompanyId = String(broadcast.companyId || "").trim();
+    const phoneNumberId = String(
+      broadcast.credentialsSnapshot?.phoneNumberId ||
+        broadcast.credentialsSnapshot?.whatsappId ||
+        "",
+    ).trim();
+
+    // A WAMID is only safe to reconcile when the persisted broadcast proves
+    // both its tenant and originating WhatsApp account. Do not fall back to
+    // the old global Message.whatsappMessageId lookup for legacy broadcasts.
+    if (
+      !dispatchCompanyId ||
+      !broadcastCompanyId ||
+      dispatchCompanyId !== broadcastCompanyId ||
+      !phoneNumberId
+    ) {
+      return {
+        success: false,
+        error: "Trusted broadcast account identity is unavailable for repair",
+        data: { repaired: false, reason: "account_identity_unavailable" },
+      };
     }
 
     if (dispatch.messageId) {
@@ -3926,10 +3982,16 @@ class BroadcastService {
       (dispatch.broadcastDispatchKey
         ? await Message.findOne({
             broadcastDispatchKey: dispatch.broadcastDispatchKey,
+            companyId: broadcast.companyId,
+            phoneNumberId,
           }).lean()
         : null) ||
       (whatsappMessageId
-        ? await Message.findOne({ whatsappMessageId }).lean()
+        ? await Message.findOne({
+            companyId: broadcast.companyId,
+            phoneNumberId,
+            whatsappMessageId,
+          }).lean()
         : null);
 
     if (existingMessage) {
@@ -3952,11 +4014,6 @@ class BroadcastService {
         success: true,
         data: { repaired: false, reason: "message_already_exists" },
       };
-    }
-
-    const broadcast = await Broadcast.findById(dispatch.broadcastId).lean();
-    if (!broadcast) {
-      return { success: false, error: "Broadcast not found for repair" };
     }
 
     const inboxText = String(dispatch.messageText || "").trim();
@@ -3994,6 +4051,7 @@ class BroadcastService {
         mediaType: repairMediaType,
         mediaFileName: String(broadcast?.mediaFileName || "").trim(),
       },
+      phoneNumberId,
     );
 
     if (!updateResult?.message?._id) {
@@ -5117,6 +5175,18 @@ class BroadcastService {
         return { success: false, error: "Broadcast not found" };
       }
 
+      const trustedBroadcastPhoneNumberId = String(
+        broadcast.credentialsSnapshot?.phoneNumberId ||
+          broadcast.credentialsSnapshot?.whatsappId ||
+          "",
+      ).trim();
+      if (!broadcast.companyId || !trustedBroadcastPhoneNumberId) {
+        return {
+          success: false,
+          error: "Trusted broadcast account identity is unavailable for stats",
+        };
+      }
+
       const startTime = new Date(broadcast.startedAt || broadcast.createdAt);
       const endTime = new Date();
       const normalizeStatNumber = (value = 0) => {
@@ -5173,6 +5243,7 @@ class BroadcastService {
         broadcastId: broadcast._id,
         ...(broadcast.createdById ? { userId: broadcast.createdById } : {}),
         ...(broadcast.companyId ? { companyId: broadcast.companyId } : {}),
+        phoneNumberId: trustedBroadcastPhoneNumberId,
         sender: "agent",
         timestamp: { $gte: startTime, $lte: endTime },
         $or: [

@@ -300,7 +300,8 @@ async function updateConversationForMissedCallAutomation({
   phone,
   callerName,
   messageText,
-  whatsappMessageId
+  whatsappMessageId,
+  phoneNumberId
 }) {
   let contact = await Contact.findOne({ userId, phone });
   if (!contact) {
@@ -363,6 +364,7 @@ async function updateConversationForMissedCallAutomation({
     sender: 'agent',
     text: messageText,
     whatsappMessageId: String(whatsappMessageId || '').trim() || undefined,
+    phoneNumberId: String(phoneNumberId || '').trim() || undefined,
     status: 'sent'
   });
 
@@ -524,7 +526,8 @@ async function processSingleMissedCall(missedCall, sendToUser) {
         phone: missedCall.fromNumber,
         callerName: missedCall.callerName,
         messageText: messageTextForInbox,
-        whatsappMessageId: messageId
+        whatsappMessageId: messageId,
+        phoneNumberId: credentials.phoneNumberId
       });
       conversation = saved.conversation;
       message = saved.message;

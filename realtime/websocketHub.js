@@ -297,6 +297,24 @@ const createWebSocketHub = ({
     sendToLocalRoom(getRoomKey('user', normalizedUserId), data);
   };
 
+  const sendToLocalScopedRooms = (roomIds, data, companyId = '') => {
+    const normalizedCompanyId = String(companyId || '').trim();
+    const targetSockets = new Set();
+    Array.from(new Set((Array.isArray(roomIds) ? roomIds : []).map((roomId) => String(roomId || '').trim()).filter(Boolean)))
+      .forEach((roomId) => {
+        const socketSet = roomMembers.get(roomId);
+        if (!socketSet) return;
+        socketSet.forEach((ws) => {
+          const socketCompanyId = String(ws?.companyId || ws?.authContext?.companyId || '').trim();
+          const tenantWide = isTenantWideRole(ws?.authContext?.normalizedRole);
+          if (normalizedCompanyId && socketCompanyId !== normalizedCompanyId && !tenantWide) return;
+          targetSockets.add(ws);
+        });
+      });
+
+    targetSockets.forEach((ws) => sendJson(ws, data));
+  };
+
   const syncConversationRoom = (ws, nextConversationId = '') => {
     if (!(ws.joinedRooms instanceof Set)) {
       ws.joinedRooms = new Set();
@@ -340,12 +358,21 @@ const createWebSocketHub = ({
 
     if (scope === 'user') {
       const targetUserId = String(event?.userId || '').trim();
-      if (targetUserId) {
-        sendToLocalUser(targetUserId, event.data || {});
+      const data = event.data || {};
+      const companyId = event?.companyId || resolveDataCompanyId(data);
+      const conversationIds = resolveDataConversationIds(data, event?.conversationId);
+      if (targetUserId && (companyId || conversationIds.length)) {
+        sendToLocalScopedRooms([
+          getRoomKey('user', targetUserId),
+          ...conversationIds.map((conversationId) => getRoomKey('conversation', conversationId))
+        ], data, companyId);
+      } else if (targetUserId) {
+        sendToLocalUser(targetUserId, data);
+      } else {
+        conversationIds.forEach((conversationId) => {
+          sendToLocalRoom(getRoomKey('conversation', conversationId), data);
+        });
       }
-      resolveDataConversationIds(event?.data || {}, event?.conversationId).forEach((conversationId) => {
-        sendToLocalRoom(getRoomKey('conversation', conversationId), event.data || {});
-      });
       return;
     }
 
@@ -427,10 +454,15 @@ const createWebSocketHub = ({
       data
     };
 
-    sendToLocalUser(normalizedUserId, data);
-    resolveDataConversationIds(data || {}, conversationId).forEach((targetConversationId) => {
-      sendToLocalRoom(getRoomKey('conversation', targetConversationId), data);
-    });
+    const conversationIds = resolveDataConversationIds(data || {}, conversationId);
+    if (companyId || conversationIds.length) {
+      sendToLocalScopedRooms([
+        getRoomKey('user', normalizedUserId),
+        ...conversationIds.map((targetConversationId) => getRoomKey('conversation', targetConversationId))
+      ], data, companyId);
+    } else {
+      sendToLocalUser(normalizedUserId, data);
+    }
     await publishRealtimeEventFn(payload);
   };
 

@@ -484,7 +484,12 @@ class WhatsAppService {
       const response = await axios.post(
         `${this.apiUrl}/${this.phoneNumberId}/messages`,
         payload,
-        { headers: this.getHeaders() }
+        {
+          headers: this.getHeaders(),
+          ...(Number.isFinite(Number(options?.timeout)) && Number(options.timeout) > 0
+            ? { timeout: Number(options.timeout) }
+            : {})
+        }
       );
       return {
         success: true,

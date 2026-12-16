@@ -59,6 +59,7 @@ const MessageSchema = new mongoose.Schema({
   deliveredTo: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   readBy: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   whatsappMessageId: { type: String, unique: true, sparse: true },
+  phoneNumberId: { type: String, default: null },
   whatsappTimestamp: Date,
   createdAt: { type: Date, default: Date.now, index: true },
   errorMessage: String,

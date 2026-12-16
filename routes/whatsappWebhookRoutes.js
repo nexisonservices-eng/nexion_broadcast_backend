@@ -43,8 +43,45 @@ const {
   forwardIvrNotificationStatus
 } = require('../services/ivrNotificationStatusBridge');
 const BroadcastDispatch = require('../models/BroadcastDispatch');
+const {
+  claimInboundMessage,
+  markProcessed,
+  markFailed
+} = require('../services/inboundWebhookIdempotencyService');
+const conversationAutomationStateService = require('../services/conversationAutomationStateService');
+const conversationAutomationLeaseService = require('../services/conversationAutomationLeaseService');
+const nexaAssistGlobalSettingsService = require('../services/nexaAssistGlobalSettingsService');
+const { createNexaAssistKnowledgeAdapter } = require('../services/nexaAssistKnowledgeAdapter');
+const { createAutomationExecutionService } = require('../services/nexaAssistAutomationExecutionService');
 const isWhatsAppStatusDebugEnabled = () =>
   String(process.env.WHATSAPP_STATUS_DEBUG || '').trim().toLowerCase() === 'true';
+
+const META_SIGNATURE_PREFIX = 'sha256=';
+
+const verifyMetaSignature = (req, secret) => {
+  const signature = req?.headers?.['x-hub-signature-256'];
+  const rawBody = req?.rawBody;
+  const normalizedSecret = String(secret || '').trim();
+  if (
+    typeof signature !== 'string' ||
+    !signature.startsWith(META_SIGNATURE_PREFIX) ||
+    !normalizedSecret ||
+    !Buffer.isBuffer(rawBody)
+  ) {
+    return false;
+  }
+
+  const suppliedDigest = signature.slice(META_SIGNATURE_PREFIX.length);
+  if (!/^[a-f0-9]{64}$/i.test(suppliedDigest)) return false;
+
+  const expectedDigest = crypto
+    .createHmac('sha256', normalizedSecret)
+    .update(rawBody)
+    .digest();
+  const actualDigest = Buffer.from(suppliedDigest, 'hex');
+  return actualDigest.length === expectedDigest.length &&
+    crypto.timingSafeEqual(actualDigest, expectedDigest);
+};
 
 const maskStatusRecipient = (value) => {
   const digits = String(value || '').replace(/\D/g, '');
@@ -207,8 +244,246 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     Conversation,
     Message,
     Broadcast,
-    emitRealtimeEvent
+    emitRealtimeEvent,
+    automationStateService = conversationAutomationStateService,
+    automationLeaseService = conversationAutomationLeaseService,
+    globalAutomationSettingsService = nexaAssistGlobalSettingsService,
+    knowledgeAdapter = createNexaAssistKnowledgeAdapter(),
+    automationExecutor = createAutomationExecutionService({ LeaseService: automationLeaseService })
   } = deps;
+  const resolveMetaConfig = deps.resolveMetaConfigFromHierarchy || resolveMetaConfigFromHierarchy;
+  const processWebhookPayloadOverride = typeof deps.processWebhookPayload === 'function'
+    ? deps.processWebhookPayload
+    : null;
+
+  const prepareAutomationDecision = async ({ conversation, normalizedType, text, messageId, companyId, userId, phoneNumberId, credentials, contact, publishRealtimeEvent }) => {
+    const base = {
+      conversationId: String(conversation?._id || ''),
+      companyId: String(companyId || ''),
+      inboundMessageId: String(messageId || ''),
+      automationGeneration: null,
+      leaseToken: null,
+      eligible: false,
+      retrievalStatus: 'skipped',
+      answerCandidate: null,
+      evidence: [],
+      confidence: 'none',
+      safeFallbackReason: null
+    };
+    if (String(normalizedType || '').toLowerCase() !== 'text' || !String(text || '').trim()) {
+      return { ...base, safeFallbackReason: 'unsupported_or_empty_inbound_message' };
+    }
+
+    let state;
+    try {
+      state = await automationStateService.getAutomationState({
+        conversationId: conversation._id,
+        companyId
+      });
+    } catch (_error) {
+      return { ...base, safeFallbackReason: 'automation_state_unavailable' };
+    }
+    if (!state) return { ...base, safeFallbackReason: 'conversation_not_found_for_company' };
+    if (state.automationStatus !== 'active') {
+      return { ...base, automationGeneration: state.automationGeneration, safeFallbackReason: `automation_${state.automationStatus || 'disabled'}` };
+    }
+
+    let globallyEnabled = false;
+    try {
+      globallyEnabled = await globalAutomationSettingsService.isGlobalAutoMessageEnabled({ companyId });
+    } catch (_error) {
+      globallyEnabled = false;
+    }
+    if (!globallyEnabled) {
+      return { ...base, automationGeneration: state.automationGeneration, safeFallbackReason: 'company_automatic_replies_disabled' };
+    }
+
+    let lease;
+    try {
+      lease = await automationLeaseService.acquireAutomationLease({
+        conversationId: conversation._id,
+        companyId,
+        automationGeneration: state.automationGeneration
+      });
+    } catch (_error) {
+      return { ...base, automationGeneration: state.automationGeneration, safeFallbackReason: 'automation_lease_unavailable' };
+    }
+    if (!lease) return { ...base, automationGeneration: state.automationGeneration, safeFallbackReason: 'automation_lease_unavailable' };
+
+    const result = {
+      ...base,
+      automationGeneration: lease.automationGeneration,
+      leaseToken: lease.leaseToken,
+      eligible: true,
+      retrievalStatus: 'pending'
+    };
+    let typingStarted = false;
+    let typingTerminalStatus = 'failed';
+    const publishNexaAssistTyping = async ({ isTyping, status }) => {
+      if (typeof publishRealtimeEvent !== 'function') return;
+      const conversationId = String(conversation?._id || '');
+      const inboundMessageId = String(messageId || '');
+      const eventId = `nexa-assist:${conversationId}:${inboundMessageId}:${isTyping ? 'started' : status}`;
+      try {
+        await publishRealtimeEvent({
+          type: 'nexa_assist_typing',
+          source: 'nexa_assist',
+          userId: 'nexa-assist',
+          displayName: 'Nexa Assist',
+          companyId: String(companyId || ''),
+          conversationId,
+          inboundMessageId,
+          automationGeneration: lease.automationGeneration,
+          eventId,
+          isTyping,
+          status,
+          updatedAt: new Date().toISOString()
+        });
+      } catch (error) {
+        // Realtime presentation must never change automation delivery behavior.
+        console.error('[NexaAssist] Failed to publish typing lifecycle event', error?.message || error);
+      }
+    };
+    try {
+      const validBeforeRetrieval = await automationLeaseService.validateAutomationLease({
+        conversationId: conversation._id,
+        companyId,
+        automationGeneration: lease.automationGeneration,
+        leaseToken: lease.leaseToken
+      });
+      if (!validBeforeRetrieval) return { ...result, eligible: false, retrievalStatus: 'skipped', safeFallbackReason: 'stale_automation_lease' };
+
+      typingStarted = true;
+      await publishNexaAssistTyping({ isTyping: true, status: 'started' });
+
+      let retrieved;
+      let fallbackReason = '';
+      let retrievalFailed = false;
+      try {
+        retrieved = await knowledgeAdapter.retrieve({
+          companyId,
+          userId,
+          phoneNumberId,
+          question: text
+        });
+      } catch (_retrievalError) {
+        retrievalFailed = true;
+        fallbackReason = 'knowledge_service_unavailable';
+        console.warn('[NexaAssist] Knowledge retrieval failed; using customer fallback', {
+          companyId: String(companyId || ''),
+          conversationId: String(conversation?._id || ''),
+          inboundMessageId: String(messageId || ''),
+          reason: fallbackReason
+        });
+      }
+      const validAfterRetrieval = await automationLeaseService.validateAutomationLease({
+        conversationId: conversation._id,
+        companyId,
+        automationGeneration: lease.automationGeneration,
+        leaseToken: lease.leaseToken
+      });
+      if (!validAfterRetrieval) {
+        typingTerminalStatus = 'cancelled';
+        return { ...result, eligible: false, retrievalStatus: 'skipped', safeFallbackReason: 'automation_generation_changed' };
+      }
+
+      const evidence = Array.isArray(retrieved?.evidence) ? retrieved.evidence : [];
+      const answer = String(retrieved?.answer || '').trim();
+      const grounded = String(retrieved?.status || '').toLowerCase() === 'answered' && answer && evidence.length > 0;
+      if (!grounded && !fallbackReason) {
+        fallbackReason = String(retrieved?.reason || 'insufficient_grounded_knowledge').trim() || 'insufficient_grounded_knowledge';
+        console.info('[NexaAssist] Grounded answer unavailable; using customer fallback', {
+          companyId: String(companyId || ''),
+          conversationId: String(conversation?._id || ''),
+          inboundMessageId: String(messageId || ''),
+          reason: fallbackReason
+        });
+      }
+      let execution = null;
+      if (automationExecutor && (grounded || fallbackReason)) {
+        execution = await automationExecutor.execute({
+          companyId,
+          userId,
+          phoneNumberId,
+          credentials,
+          conversation,
+          contact,
+          to: contact?.phone || contact?.phoneDigits || conversation?.contactPhone,
+          inboundMessageId: messageId,
+          automationGeneration: lease.automationGeneration,
+          leaseToken: lease.leaseToken,
+          answer: grounded ? answer : '',
+          evidence: grounded ? evidence : [],
+          confidence: grounded ? retrieved.confidence : 'none',
+          useFallback: !grounded,
+          fallbackReason: grounded ? '' : fallbackReason,
+          publishRealtimeEvent
+        });
+        if (
+          grounded &&
+          String(execution?.status || '').toLowerCase() === 'skipped' &&
+          String(execution?.reason || '').trim() === 'grounded_answer_required'
+        ) {
+          fallbackReason = 'generated_answer_validation_failed';
+          console.info('[NexaAssist] Generated answer validation failed; using customer fallback', {
+            companyId: String(companyId || ''),
+            conversationId: String(conversation?._id || ''),
+            inboundMessageId: String(messageId || ''),
+            reason: fallbackReason
+          });
+          execution = await automationExecutor.execute({
+            companyId,
+            userId,
+            phoneNumberId,
+            credentials,
+            conversation,
+            contact,
+            to: contact?.phone || contact?.phoneDigits || conversation?.contactPhone,
+            inboundMessageId: messageId,
+            automationGeneration: lease.automationGeneration,
+            leaseToken: lease.leaseToken,
+            answer: '',
+            evidence: [],
+            confidence: 'none',
+            useFallback: true,
+            fallbackReason,
+            publishRealtimeEvent
+          });
+        }
+      }
+      const executionStatus = String(execution?.status || '').toLowerCase();
+      typingTerminalStatus = ['failed', 'ambiguous'].includes(executionStatus)
+        ? 'failed'
+        : executionStatus === 'skipped' ? 'cancelled' : 'completed';
+      return {
+        ...result,
+        retrievalStatus: grounded ? 'answered' : retrievalFailed ? 'unavailable' : 'no_answer',
+        answerCandidate: grounded ? answer : null,
+        evidence: grounded ? evidence : [],
+        confidence: grounded ? retrieved.confidence || 'low' : 'none',
+        safeFallbackReason: grounded ? null : fallbackReason,
+        fallbackUsed: !grounded && Boolean(fallbackReason),
+        execution
+      };
+    } catch (_error) {
+      typingTerminalStatus = 'failed';
+      return { ...result, eligible: false, retrievalStatus: 'unavailable', safeFallbackReason: 'knowledge_service_unavailable' };
+    } finally {
+      if (typingStarted) {
+        await publishNexaAssistTyping({ isTyping: false, status: typingTerminalStatus });
+      }
+      try {
+        await automationLeaseService.releaseAutomationLease({
+          conversationId: conversation._id,
+          companyId,
+          automationGeneration: lease.automationGeneration,
+          leaseToken: lease.leaseToken
+        });
+      } catch (_releaseError) {
+        console.error('[NexaAssist] Failed to release preparation lease');
+      }
+    }
+  };
 
   const handleWebhookVerification = (req, res) => {
     const mode = req.query['hub.mode'];
@@ -245,7 +520,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         try {
           const userId = await resolveUserIdByPhoneNumberId(phoneNumberId);
           if (!userId) continue;
-          const metaConfig = await resolveMetaConfigFromHierarchy({ userId });
+          const metaConfig = await resolveMetaConfig({ userId });
           const appSecret = String(metaConfig?.appSecret || '').trim();
           if (appSecret) return { secret: appSecret, source: 'super_admin' };
         } catch (error) {
@@ -261,16 +536,6 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
       secret: String(fallbackSecret).trim(),
       source: fallbackSecret ? 'backend_environment' : 'missing'
     };
-  };
-
-  const verifyMetaSignature = (req, secret) => {
-    const signature = req.headers['x-hub-signature-256'];
-    if (!signature || !secret || !req.rawBody) return false;
-    const expected = `sha256=${crypto
-      .createHmac('sha256', secret)
-      .update(req.rawBody)
-      .digest('hex')}`;
-    return signature === expected;
   };
 
   const toTitleCase = (value = '') =>
@@ -645,7 +910,14 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     };
   };
 
-  const handleIncomingMessage = async (messageData, value, userId, companyId) => {
+  const handleIncomingMessage = async (messageData, value, userId, companyId, phoneNumberId, credentials) => {
+    let inboundClaim = null;
+    const claimIdentity = {
+      companyId,
+      userId,
+      phoneNumberId,
+      whatsappMessageId: messageData?.id
+    };
     try {
       console.log('Processing incoming message...');
 
@@ -671,6 +943,22 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         interactionTitle
       } = extracted;
       const messageId = firstNonEmpty(messageData?.id, extractedMessageId);
+      if (!messageId) {
+        const missingMessageIdError = new Error('Incoming WhatsApp message has no message ID');
+        missingMessageIdError.code = 'INBOUND_MESSAGE_ID_MISSING';
+        throw missingMessageIdError;
+      }
+      claimIdentity.whatsappMessageId = messageId;
+      inboundClaim = await claimInboundMessage(claimIdentity);
+      if (!inboundClaim.claimed) {
+        console.info('[WhatsAppInbound] duplicate_or_recovery_skipped', {
+          messageId,
+          companyId: String(companyId || ''),
+          phoneNumberId: String(phoneNumberId || ''),
+          reason: inboundClaim.reason
+        });
+        return;
+      }
       const incomingMediaPayload = mediaType
         ? contentPayload?.[mediaType] || messageData?.[mediaType] || {}
         : {};
@@ -789,12 +1077,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
           (await Message.findOne({
             userId,
             companyId,
-            whatsappMessageId: whatsappContextMessageId
-          })
-            .select('_id')
-            .lean()) ||
-          (await Message.findOne({
-            userId,
+            phoneNumberId,
             whatsappMessageId: whatsappContextMessageId
           })
             .select('_id')
@@ -1012,6 +1295,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         interactionTitle: interactionTitle || undefined,
         replyTo: replyToMessageId || undefined,
         whatsappMessageId: messageId,
+        phoneNumberId: String(phoneNumberId || '').trim() || undefined,
         status: 'received',
         whatsappTimestamp: Number.isFinite(Number(extractedTimestamp))
           ? new Date(Number(extractedTimestamp) * 1000)
@@ -1240,8 +1524,45 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         emitRealtimeEvent(recipientUserId, inboundMessageEvent);
       }
 
+      const automationDecision = await prepareAutomationDecision({
+        conversation,
+        normalizedType,
+        text,
+        messageId,
+        companyId,
+        userId,
+        phoneNumberId,
+        credentials,
+        contact,
+        publishRealtimeEvent: (payload) => Promise.allSettled(
+          [...eventRecipients].map((recipientUserId) => emitRealtimeEvent(recipientUserId, payload))
+        )
+      });
+      console.info('[NexaAssist] automation decision', {
+        companyId: String(automationDecision?.companyId || companyId || ''),
+        conversationId: String(automationDecision?.conversationId || conversation?._id || ''),
+        inboundMessageId: String(automationDecision?.inboundMessageId || messageId || ''),
+        eligible: automationDecision?.eligible === true,
+        retrievalStatus: automationDecision?.retrievalStatus || 'skipped',
+        safeFallbackReason: automationDecision?.safeFallbackReason || null,
+        executionStatus: automationDecision?.execution?.status || null,
+        executionReason: automationDecision?.execution?.reason || null
+      });
+      await markProcessed({ identity: claimIdentity, claimToken: inboundClaim.claimToken });
       console.log('Message processing complete');
+      return automationDecision;
     } catch (error) {
+      if (inboundClaim?.claimed) {
+        try {
+          await markFailed({
+            identity: claimIdentity,
+            claimToken: inboundClaim.claimToken,
+            errorCode: error?.code || 'INBOUND_PROCESSING_FAILED'
+          });
+        } catch (claimError) {
+          console.error('[WhatsAppInbound] Failed to record idempotency failure:', claimError?.message || claimError);
+        }
+      }
       console.error('Error in handleIncomingMessage:', error);
       throw error;
     }
@@ -1266,7 +1587,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     }
   };
 
-  const handleMessageStatus = async (statusData, userId, companyId) => {
+  const handleMessageStatus = async (statusData, userId, companyId, phoneNumberId) => {
     let diagnosticMessage = null;
     let bridgeIssue = null;
     let statsSyncFailed = false;
@@ -1351,32 +1672,25 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
       }
 
       let message = null;
-      if (companyId) {
-        message = await Message.findOne({ whatsappMessageId: messageId, companyId });
+      if (companyId && phoneNumberId && messageId) {
+        message = await Message.findOne({
+          whatsappMessageId: messageId,
+          companyId,
+          phoneNumberId
+        });
         diagnosticMessage = message;
       }
       if (!message) {
-        console.log('No message found for whatsappMessageId:', messageId, 'attempting repair from dispatch');
-        const repairResult = await broadcastService.repairBroadcastDispatchInbox({
-          whatsappMessageId: messageId
-        });
-        if (repairResult?.success) {
-          message = await Message.findOne({ whatsappMessageId: messageId, companyId });
-          if (!message) {
-            message = await Message.findOne({ whatsappMessageId: messageId });
-          }
-        }
-        if (!message) {
-          console.warn('[WHATSAPP_STATUS_UNMATCHED]', JSON.stringify({
-            ts: new Date().toISOString(),
-            wamid: messageId || null,
-            status: status || null,
-            recipient: maskStatusRecipient(recipient),
-            repairAttempted: true,
-            repairSucceeded: Boolean(repairResult?.success)
-          }));
-          return;
-        }
+        console.warn('[WHATSAPP_STATUS_UNMATCHED]', JSON.stringify({
+          ts: new Date().toISOString(),
+          wamid: messageId || null,
+          status: status || null,
+          recipient: maskStatusRecipient(recipient),
+          accountScopedLookup: Boolean(companyId && phoneNumberId),
+          repairAttempted: false,
+          reason: !companyId || !phoneNumberId ? 'missing_account_identity' : 'account_scoped_message_not_found'
+        }));
+        return;
       }
 
       const oldStatus = message.status;
@@ -1698,8 +2012,10 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
           ? await getWhatsAppCredentialsByUserId(userId)
           : null;
         const companyId = credentials?.companyId || null;
+        const trustedPhoneNumberId = String(credentials?.phoneNumberId || '').trim();
         console.info('[WhatsAppWebhook] Change mapped', {
           phoneNumberId: String(phoneNumberId || ''),
+          trustedPhoneNumberId: trustedPhoneNumberId || null,
           messages: messageList.length,
           statuses: statusList.length,
           userResolved: Boolean(userId),
@@ -1717,7 +2033,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         for (const messageData of messageList) {
           if (messageData && userId && companyId) {
             try {
-              await handleIncomingMessage(messageData, value, userId, companyId);
+              await handleIncomingMessage(messageData, value, userId, companyId, trustedPhoneNumberId, credentials);
               console.info('[WhatsAppWebhook] Inbound message processed', {
                 messageId: String(messageData.id || ''),
                 userId: String(userId),
@@ -1734,11 +2050,14 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         }
 
         for (const statusData of statusList) {
-          await handleMessageStatus(statusData, userId || null, companyId || null);
+          await handleMessageStatus(statusData, userId || null, companyId || null, trustedPhoneNumberId || null);
         }
       }
     }
   };
+
+  const dispatchWebhookPayload = (data) =>
+    (processWebhookPayloadOverride || processWebhookPayload)(data);
 
   const logWebhookArrival = (req, path) => {
     console.info('[WhatsAppWebhook] POST received', {
@@ -1768,36 +2087,54 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     // Acknowledge immediately so Meta retries are avoided on slow downstream processing.
     res.sendStatus(200);
 
-    processWebhookPayload(req.body).catch((error) => {
+    dispatchWebhookPayload(req.body).catch((error) => {
       console.error('Webhook error (async):', error);
     });
   });
 
-  app.post('/webhook', (req, res) => {
+  app.post('/webhook', async (req, res) => {
     logWebhookArrival(req, '/webhook');
-    const data = req.body;
+    // Keep this compatibility endpoint, but apply the same signature
+    // validation as the canonical endpoint before reading or processing data.
+    try {
+      const { secret, source } = await resolveWebhookAppSecret(req);
+      if (!verifyMetaSignature(req, secret)) {
+        console.warn('[WhatsAppWebhook] Compatibility POST rejected: invalid Meta signature', {
+          signaturePresent: Boolean(req.headers?.['x-hub-signature-256']),
+          appSecretConfigured: Boolean(secret),
+          appSecretSource: source,
+          rawBodyAvailable: Boolean(req.rawBody),
+          contentType: String(req.headers?.['content-type'] || '')
+        });
+        return res.sendStatus(401);
+      }
 
-    console.log('Webhook received:', {
-      object: data?.object || 'unknown',
-      entries: Array.isArray(data?.entry) ? data.entry.length : 0
-    });
-    if (ENABLE_DEBUG_LOGS) {
-      console.log('Webhook payload (debug):', JSON.stringify(data, null, 2));
+      const data = req.body;
+      console.log('Webhook received:', {
+        object: data?.object || 'unknown',
+        entries: Array.isArray(data?.entry) ? data.entry.length : 0
+      });
+
+      // Acknowledge immediately to keep webhook sender latency low.
+      res.sendStatus(200);
+
+      dispatchWebhookPayload(data).catch((error) => {
+        console.error('Webhook error (async):', error);
+      });
+      return undefined;
+    } catch (error) {
+      console.error('[WhatsAppWebhook] Compatibility signature validation failed:', error?.message || error);
+      return res.sendStatus(401);
     }
-
-    // Acknowledge immediately to keep webhook sender latency low.
-    res.sendStatus(200);
-
-    processWebhookPayload(data).catch((error) => {
-      console.error('Webhook error (async):', error);
-    });
   });
   return {
     processWebhookPayload,
+    prepareAutomationDecision,
     normalizeIncomingMessagePayload: extractIncomingMessagePayload
   };
 };
 
 module.exports = {
-  registerWhatsAppWebhookRoutes
+  registerWhatsAppWebhookRoutes,
+  verifyMetaSignature
 };

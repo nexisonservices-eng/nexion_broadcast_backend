@@ -33,6 +33,7 @@ const {
   isTenantWideRole
 } = require('../utils/accessControl');
 const { createRedisRateLimiter } = require('../middleware/redisRateLimit');
+const conversationAutomationStateService = require('../services/conversationAutomationStateService');
 
 const setInboxNoCacheHeaders = (res) => {
   res.set({
@@ -671,6 +672,119 @@ router.use(
     auditEvent: 'conversation_policy'
   })
 );
+
+const getTrustedAutomationContext = (req = {}) => {
+  const authenticatedUserId = toCleanString(req?.user?.id);
+  const authenticatedCompanyId = toCleanString(req?.user?.companyId);
+  const requestCompanyId = toCleanString(req?.companyId);
+  const bodyCompanyId = toCleanString(req?.body?.companyId);
+
+  // The tenant policy may support legacy tenant-selection headers, but an
+  // automation mutation must never let a request body replace authenticated
+  // company identity.
+  if (bodyCompanyId && (!authenticatedCompanyId || bodyCompanyId !== authenticatedCompanyId)) {
+    return { userId: authenticatedUserId, companyId: '', bodyCompanyOverride: true };
+  }
+
+  return {
+    userId: authenticatedUserId,
+    companyId: authenticatedCompanyId || requestCompanyId,
+    bodyCompanyOverride: false
+  };
+};
+
+const automationResponse = (state) => ({
+  status: state?.automationStatus || 'disabled',
+  pausedAt: state?.automationPausedAt || null,
+  pausedBy: state?.automationPausedBy ? String(state.automationPausedBy) : null,
+  pauseReason: state?.automationPauseReason || null,
+  generation: Number(state?.automationGeneration || 0)
+});
+
+const emitAutomationRealtimeUpdate = (req, conversationId, companyId, state) => {
+  const automation = automationResponse(state);
+  emitInboxRealtimeUpdate(req, {
+    type: 'conversation_automation_updated',
+    conversationId,
+    companyId,
+    automationStatus: automation.status,
+    automationPausedAt: automation.pausedAt,
+    automationPausedBy: automation.pausedBy,
+    automationPauseReason: automation.pauseReason,
+    automationGeneration: automation.generation
+  });
+};
+
+const sendAutomationRouteError = (res, error) => {
+  const status = Number(error?.status);
+  if (status >= 400 && status < 500) {
+    return res.status(status).json({
+      success: false,
+      error: String(error?.message || 'Invalid automation request')
+    });
+  }
+  return res.status(500).json({
+    success: false,
+    error: 'Unable to update conversation automation state'
+  });
+};
+
+const createAutomationRouteHandlers = ({ stateService = conversationAutomationStateService } = {}) => {
+  const handle = (operation) => async (req, res) => {
+    const context = getTrustedAutomationContext(req);
+    if (!context.userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized' });
+    }
+    if (context.bodyCompanyOverride) {
+      return res.status(403).json({
+        success: false,
+        error: 'Company identity must come from authenticated context'
+      });
+    }
+    if (!context.companyId) {
+      return res.status(403).json({
+        success: false,
+        error: 'A valid authenticated company is required'
+      });
+    }
+
+    try {
+      const options = {
+        conversationId: req.params.id,
+        companyId: context.companyId
+      };
+      if (operation === 'pause') {
+        options.userId = context.userId;
+        options.pauseReason = req.body?.pauseReason;
+      }
+
+      const state = await stateService[operation === 'get' ? 'getAutomationState' : `${operation}Automation`](options);
+      if (!state) {
+        return res.status(404).json({ success: false, error: 'Conversation not found' });
+      }
+      if (operation !== 'get') {
+        emitAutomationRealtimeUpdate(req, String(req.params.id || '').trim(), context.companyId, state);
+      }
+      return res.json({ success: true, automation: automationResponse(state) });
+    } catch (error) {
+      return sendAutomationRouteError(res, error);
+    }
+  };
+
+  return {
+    get: handle('get'),
+    pause: handle('pause'),
+    resume: handle('resume'),
+    disable: handle('disable')
+  };
+};
+
+const automationRouteHandlers = createAutomationRouteHandlers();
+
+router.get('/:id/automation', automationRouteHandlers.get);
+router.patch('/:id/automation/pause', automationRouteHandlers.pause);
+router.patch('/:id/automation/resume', automationRouteHandlers.resume);
+router.patch('/:id/automation/disable', automationRouteHandlers.disable);
 
 // Get all conversations with optional filters
 router.get('/', inboxListRateLimit, (req, res) => {
@@ -1501,5 +1615,7 @@ router.put('/:id/read', async (req, res) => {
 });
 
 router.delete('/:id', (req, res) => conversationController.deleteConversation(req, res));
+
+router.createAutomationRouteHandlers = createAutomationRouteHandlers;
 
 module.exports = router;

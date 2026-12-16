@@ -224,6 +224,160 @@ test('existing full-stack mock mode returns IDs without any Graph request', asyn
   assert.match(result.campaignId, /^mock-campaign-/);
 });
 
+test('legacy Instant Form creation uses the lead-generation Ad Set payload and selected form', async () => {
+  const requests = [];
+  let creativeOptions;
+  const graphRequest = async (request) => {
+    requests.push(request);
+    if (request.path.endsWith('/campaigns')) return { status: 200, data: { id: 'campaign' } };
+    if (request.path.endsWith('/adsets')) return { status: 200, data: { id: 'adset' } };
+    if (request.path.endsWith('/ads')) return { status: 200, data: { id: 'ad' } };
+    return { status: 200, data: { id: 'unexpected' } };
+  };
+  const context = {
+    console: quiet,
+    getEnvConfig: () => ({ apiVersion: 'v24.0', bidStrategy: 'LOWEST_COST_WITH_BID_CAP', bidAmount: 5000 }),
+    GRAPH_BASE_URL: 'https://example.invalid',
+    ensureConnectedMetaUser: async () => ({
+      accessToken: 'user-token',
+      connection: { selectedAdAccountId: 'act_1', selectedPageId: 'page-123' }
+    }),
+    shouldUseMockMode: () => false,
+    resolveCreativePageContext: async () => ({ pageId: 'page-123', pageAccessToken: 'page-token-123', accessiblePages: [] }),
+    buildCreativeDestination: () => ({ whatsappNumber: '', destinationUrl: 'https://example.com' }),
+    buildTargeting: () => ({ geo_locations: { countries: ['IN'] } }),
+    buildPlacement: () => ({}),
+    buildPromotedObject: () => { throw new Error('buildPromotedObject must not run for Instant Form campaigns'); },
+    normalizeMetaScheduleTime: (value) => value,
+    buildAdAccountPath,
+    graphRequest,
+    metaCreativeService: {
+      createCreative: async (options) => {
+        creativeOptions = options;
+        return { id: 'creative' };
+      }
+    },
+    adCreation: { create: async () => 'ad' },
+    buildStageError,
+    buildStageErrorWithDetails: stageError,
+    extractApiErrorMessage: (error) => error.message
+  };
+  vm.runInNewContext(source.slice(source.indexOf('const createFullAdStack ='),
+    source.indexOf('const fetchCampaignInsights =')) + '\nthis.create = createFullAdStack;', context);
+
+  await context.create({
+    userId: 'user',
+    campaign: {
+      campaignName: 'Instant Form legacy',
+      objective: 'OUTCOME_LEADS',
+      conversionLocation: 'instant_form',
+      leadGenFormId: 'form-456',
+      configuredPageId: 'page-123',
+      status: 'PAUSED',
+      creative: { mediaType: 'image', callToAction: 'LEARN_MORE' },
+      targeting: {},
+      budget: { dailyBudget: 100 },
+      placement: {}
+    }
+  });
+
+  const adSetRequest = requests.find((request) => request.path.endsWith('/adsets'));
+  assert.equal(adSetRequest.data.optimization_goal, 'LEAD_GENERATION');
+  assert.equal(adSetRequest.data.destination_type, 'ON_AD');
+  assert.equal(adSetRequest.data.promoted_object.page_id, 'page-123');
+  assert.equal(Object.keys(adSetRequest.data.promoted_object).length, 1);
+  assert.equal(Object.hasOwn(adSetRequest.data, 'pixel_id'), false);
+  assert.equal(Object.hasOwn(adSetRequest.data, 'custom_event_type'), false);
+  assert.equal(creativeOptions.conversionLocation, 'instant_form');
+  assert.equal(creativeOptions.leadGenFormId, 'form-456');
+});
+
+test('legacy Instant Form creation rejects a missing selected form before campaign creation', async () => {
+  let campaignPosts = 0;
+  const context = {
+    console: quiet,
+    getEnvConfig: () => ({ apiVersion: 'v24.0' }),
+    GRAPH_BASE_URL: 'https://example.invalid',
+    ensureConnectedMetaUser: async () => ({ accessToken: 'user-token', connection: { selectedAdAccountId: 'act_1', selectedPageId: 'page-123' } }),
+    shouldUseMockMode: () => false,
+    resolveCreativePageContext: async () => ({ pageId: 'page-123', pageAccessToken: 'page-token-123', accessiblePages: [] }),
+    buildCreativeDestination: () => ({ whatsappNumber: '', destinationUrl: 'https://example.com' }),
+    buildTargeting: () => ({}),
+    buildPlacement: () => ({}),
+    buildPromotedObject: () => ({}),
+    normalizeMetaScheduleTime: (value) => value,
+    buildAdAccountPath,
+    graphRequest: async (request) => {
+      if (request.path.endsWith('/campaigns')) campaignPosts += 1;
+      return { status: 200, data: { id: 'unexpected' } };
+    },
+    metaCreativeService: { createCreative: async () => ({ id: 'creative' }) },
+    adCreation: { create: async () => 'ad' },
+    buildStageError,
+    buildStageErrorWithDetails: stageError,
+    extractApiErrorMessage: (error) => error.message
+  };
+  vm.runInNewContext(source.slice(source.indexOf('const createFullAdStack ='),
+    source.indexOf('const fetchCampaignInsights =')) + '\nthis.create = createFullAdStack;', context);
+
+  await assert.rejects(context.create({
+    userId: 'user',
+    campaign: {
+      campaignName: 'Missing form', objective: 'OUTCOME_LEADS', conversionLocation: 'instant_form',
+      configuredPageId: 'page-123', status: 'PAUSED', targeting: {}, budget: { dailyBudget: 100 }, placement: {}
+    }
+  }), /Facebook Lead Form is required/);
+  assert.equal(campaignPosts, 0);
+});
+
+test('legacy Website Leads retain the existing website conversion payload', async () => {
+  const requests = [];
+  const graphRequest = async (request) => {
+    requests.push(request);
+    if (request.path.endsWith('/campaigns')) return { status: 200, data: { id: 'campaign' } };
+    if (request.path.endsWith('/adsets')) return { status: 200, data: { id: 'adset' } };
+    if (request.path.endsWith('/ads')) return { status: 200, data: { id: 'ad' } };
+    return { status: 200, data: { id: 'unexpected' } };
+  };
+  const context = {
+    console: quiet,
+    getEnvConfig: () => ({ apiVersion: 'v24.0', bidStrategy: 'LOWEST_COST_WITH_BID_CAP', bidAmount: 5000 }),
+    GRAPH_BASE_URL: 'https://example.invalid',
+    ensureConnectedMetaUser: async () => ({ accessToken: 'user-token', connection: { selectedAdAccountId: 'act_1', selectedPageId: 'page-123' } }),
+    shouldUseMockMode: () => false,
+    resolveCreativePageContext: async () => ({ pageId: 'page-123', pageAccessToken: 'page-token-123', accessiblePages: [] }),
+    buildCreativeDestination: () => ({ whatsappNumber: '', destinationUrl: 'https://example.com' }),
+    buildTargeting: () => ({ geo_locations: { countries: ['IN'] } }),
+    buildPlacement: () => ({}),
+    buildPromotedObject: ({ pageId }) => ({ pixel_id: 'pixel-123', custom_event_type: 'LEAD', page_id: pageId }),
+    normalizeMetaScheduleTime: (value) => value,
+    buildAdAccountPath,
+    graphRequest,
+    metaCreativeService: { createCreative: async () => ({ id: 'creative' }) },
+    adCreation: { create: async () => 'ad' },
+    buildStageError,
+    buildStageErrorWithDetails: stageError,
+    extractApiErrorMessage: (error) => error.message
+  };
+  vm.runInNewContext(source.slice(source.indexOf('const createFullAdStack ='),
+    source.indexOf('const fetchCampaignInsights =')) + '\nthis.create = createFullAdStack;', context);
+
+  await context.create({
+    userId: 'user',
+    campaign: {
+      campaignName: 'Website Leads legacy', objective: 'OUTCOME_LEADS', conversionLocation: 'website',
+      configuredPageId: 'page-123', status: 'PAUSED', creative: { mediaType: 'image' },
+      targeting: {}, budget: { dailyBudget: 100 }, placement: {}
+    }
+  });
+
+  const adSetRequest = requests.find((request) => request.path.endsWith('/adsets'));
+  assert.equal(adSetRequest.data.optimization_goal, 'LINK_CLICKS');
+  assert.equal(Object.hasOwn(adSetRequest.data, 'destination_type'), false);
+  assert.equal(adSetRequest.data.promoted_object.pixel_id, 'pixel-123');
+  assert.equal(adSetRequest.data.promoted_object.custom_event_type, 'LEAD');
+});
+
 test('CRUD creation uses the resolver and resumes saved IDs without recreating the stack', async () => {
   const requests = [];
   let visible = false;

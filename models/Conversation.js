@@ -21,6 +21,18 @@ const ConversationSchema = new mongoose.Schema({
     default: 'active',
     index: true
   },
+  automationStatus: {
+    type: String,
+    enum: ['disabled', 'active', 'paused'],
+    default: 'disabled'
+  },
+  automationPausedAt: { type: Date, default: null },
+  automationPausedBy: { type: mongoose.Schema.Types.ObjectId, default: null },
+  automationPauseReason: { type: String, default: null },
+  automationGeneration: { type: Number, default: 0 },
+  automationLeaseToken: { type: String, default: null, select: false },
+  automationLeaseExpiresAt: { type: Date, default: null },
+  automationLeaseGeneration: { type: Number, default: null },
   leadStatus: {
     type: String,
     enum: ['new_lead', 'interested', 'follow_up', 'proposal_sent', 'converted', 'closed'],
