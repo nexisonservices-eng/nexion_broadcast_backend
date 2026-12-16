@@ -53,6 +53,9 @@ const conversationAutomationLeaseService = require('../services/conversationAuto
 const nexaAssistGlobalSettingsService = require('../services/nexaAssistGlobalSettingsService');
 const { createNexaAssistKnowledgeAdapter } = require('../services/nexaAssistKnowledgeAdapter');
 const { createAutomationExecutionService } = require('../services/nexaAssistAutomationExecutionService');
+const whatsappService = require('../services/whatsappService');
+const NEXA_ASSIST_TYPING_REFRESH_MS = 18_000;
+const NEXA_ASSIST_TYPING_CLEANUP_TIMEOUT_MS = 250;
 const isWhatsAppStatusDebugEnabled = () =>
   String(process.env.WHATSAPP_STATUS_DEBUG || '').trim().toLowerCase() === 'true';
 
@@ -266,7 +269,9 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     automationLeaseService = conversationAutomationLeaseService,
     globalAutomationSettingsService = nexaAssistGlobalSettingsService,
     knowledgeAdapter = createNexaAssistKnowledgeAdapter(),
-    automationExecutor = createAutomationExecutionService({ LeaseService: automationLeaseService })
+    automationExecutor = createAutomationExecutionService({ LeaseService: automationLeaseService }),
+    nativeTypingService = whatsappService,
+    nativeTypingRefreshMs = NEXA_ASSIST_TYPING_REFRESH_MS
   } = deps;
   const resolveMetaConfig = deps.resolveMetaConfigFromHierarchy || resolveMetaConfigFromHierarchy;
   const resolveMetaConfigByAppId = deps.resolveMetaConfigByAppId || (async () => null);
@@ -344,6 +349,64 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     };
     let typingStarted = false;
     let typingTerminalStatus = 'failed';
+    let nativeTypingTimer = null;
+    let nativeTypingStopped = false;
+    let nativeTypingInFlight = null;
+    let nativeTypingAbortController = null;
+    const sendNativeTyping = async () => {
+      if (nativeTypingStopped || nativeTypingInFlight) return;
+      const abortController = new AbortController();
+      nativeTypingAbortController = abortController;
+      const request = (async () => {
+        try {
+          const outcome = await nativeTypingService.sendTypingIndicator(messageId, credentials, {
+            signal: abortController.signal
+          });
+          if (!outcome?.success && !(nativeTypingStopped && outcome?.cancelled)) {
+            console.warn('[NexaAssist] WhatsApp typing indicator unavailable', {
+              companyId: String(companyId || ''),
+              inboundMessageId: String(messageId || ''),
+              errorCode: String(outcome?.errorCode || 'WHATSAPP_TYPING_REQUEST_FAILED')
+            });
+          }
+        } catch (error) {
+          if (nativeTypingStopped && (error?.code === 'ERR_CANCELED' || error?.name === 'AbortError' || error?.name === 'CanceledError')) {
+            return;
+          }
+          console.warn('[NexaAssist] WhatsApp typing indicator unavailable', {
+            companyId: String(companyId || ''),
+            inboundMessageId: String(messageId || ''),
+            errorName: String(error?.name || 'Error').slice(0, 80)
+          });
+        } finally {
+          if (nativeTypingInFlight === request) nativeTypingInFlight = null;
+          if (nativeTypingAbortController === abortController) nativeTypingAbortController = null;
+        }
+      })();
+      nativeTypingInFlight = request;
+      await request;
+    };
+    const startNativeTyping = () => {
+      void sendNativeTyping();
+      nativeTypingTimer = setInterval(() => {
+        void sendNativeTyping();
+      }, nativeTypingRefreshMs);
+      if (typeof nativeTypingTimer.unref === 'function') nativeTypingTimer.unref();
+    };
+    const stopNativeTyping = async () => {
+      nativeTypingStopped = true;
+      if (nativeTypingTimer) {
+        clearInterval(nativeTypingTimer);
+        nativeTypingTimer = null;
+      }
+      if (nativeTypingAbortController) nativeTypingAbortController.abort();
+      const inFlight = nativeTypingInFlight;
+      if (!inFlight) return;
+      await Promise.race([
+        inFlight,
+        new Promise(resolve => setTimeout(resolve, NEXA_ASSIST_TYPING_CLEANUP_TIMEOUT_MS))
+      ]);
+    };
     const publishNexaAssistTyping = async ({ isTyping, status }) => {
       if (typeof publishRealtimeEvent !== 'function') return;
       const conversationId = String(conversation?._id || '');
@@ -388,6 +451,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
 
       typingStarted = true;
       await publishNexaAssistTyping({ isTyping: true, status: 'started' });
+      startNativeTyping();
 
       let retrieved;
       let fallbackReason = '';
@@ -541,6 +605,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         safeFallbackReason: stage === 'retrieval' ? 'knowledge_service_unavailable' : 'automation_lease_unavailable'
       };
     } finally {
+      await stopNativeTyping();
       if (typingStarted) {
         await publishNexaAssistTyping({ isTyping: false, status: typingTerminalStatus });
       }

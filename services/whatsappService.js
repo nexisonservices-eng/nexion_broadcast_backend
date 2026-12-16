@@ -1093,6 +1093,44 @@ class WhatsAppService {
     }
   }
 
+  async sendTypingIndicator(messageId, credentials = null, options = {}) {
+    const normalizedMessageId = String(messageId || '').trim();
+    const phoneNumberId = String(credentials?.phoneNumberId || '').trim();
+    const accessToken = String(credentials?.accessToken || '').trim();
+    if (!normalizedMessageId || !phoneNumberId || !accessToken) {
+      return { success: false, errorCode: 'WHATSAPP_TYPING_CONTEXT_MISSING' };
+    }
+
+    try {
+      const response = await axios.post(
+        `${this.apiUrl}/${phoneNumberId}/messages`,
+        {
+          messaging_product: 'whatsapp',
+          status: 'read',
+          message_id: normalizedMessageId,
+          typing_indicator: { type: 'text' }
+        },
+        {
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json'
+          },
+          timeout: META_REQUEST_TIMEOUT_MS,
+          ...(options?.signal ? { signal: options.signal } : {})
+        }
+      );
+      return { success: true, data: response.data };
+    } catch (error) {
+      return {
+        success: false,
+        cancelled: error?.code === 'ERR_CANCELED' || error?.name === 'CanceledError',
+        errorCode: String(error?.response?.data?.error?.code || error?.code || 'WHATSAPP_TYPING_REQUEST_FAILED')
+          .replace(/[^a-zA-Z0-9_.:-]/g, '')
+          .slice(0, 120)
+      };
+    }
+  }
+
   async uploadTemplateImage(file, credentials) {
     return this.uploadTemplateMedia(file, credentials, 'image');
   }
