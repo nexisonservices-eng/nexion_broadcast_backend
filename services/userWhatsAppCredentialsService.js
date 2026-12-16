@@ -285,11 +285,16 @@ const getWhatsAppCredentialsForUser = async ({ authHeader = '', userId = null, f
 };
 
 const resolveUserIdByPhoneNumberId = async (phoneNumberId) => {
+  const mapping = await resolveWhatsAppUserMappingByPhoneNumberId(phoneNumberId);
+  return mapping?.userId || null;
+};
+
+const resolveWhatsAppUserMappingByPhoneNumberId = async (phoneNumberId, { forceRefresh = false } = {}) => {
   if (!phoneNumberId) return null;
 
   const key = String(phoneNumberId);
   const cached = phoneNumberToUserIdCache.get(key);
-  if (cached) return cached;
+  if (!forceRefresh && cached) return { userId: cached, duplicateCount: 1 };
 
   if (!ADMIN_INTERNAL_API_KEY) return null;
 
@@ -309,7 +314,11 @@ const resolveUserIdByPhoneNumberId = async (phoneNumberId) => {
 
       if (resolvedUserId) {
         phoneNumberToUserIdCache.set(key, resolvedUserId);
-        return resolvedUserId;
+        return {
+          userId: resolvedUserId,
+          companyId: response.data?.data?.companyId || null,
+          duplicateCount: Number(response.data?.data?.duplicateCount || 1)
+        };
       }
     } catch (error) {
       continue;
@@ -416,6 +425,7 @@ module.exports = {
   getAdminBackendConfig,
   getWhatsAppCredentialsForUser,
   resolveUserIdByPhoneNumberId,
+  resolveWhatsAppUserMappingByPhoneNumberId,
   resolveUserIdByRegisteredPhone,
   getWhatsAppCredentialsByUserId,
   updateUserCredentialsByUserId

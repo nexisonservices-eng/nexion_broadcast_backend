@@ -236,6 +236,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     whatsappConfig,
     ENABLE_DEBUG_LOGS,
     resolveUserIdByPhoneNumberId,
+    resolveWhatsAppUserMappingByPhoneNumberId,
     getWhatsAppCredentialsByUserId,
     getLeadScoringSettings,
     applyIncomingMessageScore,
@@ -252,11 +253,12 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     automationExecutor = createAutomationExecutionService({ LeaseService: automationLeaseService })
   } = deps;
   const resolveMetaConfig = deps.resolveMetaConfigFromHierarchy || resolveMetaConfigFromHierarchy;
+  const resolveMetaConfigByAppId = deps.resolveMetaConfigByAppId || (async () => null);
   const processWebhookPayloadOverride = typeof deps.processWebhookPayload === 'function'
     ? deps.processWebhookPayload
     : null;
 
-  const prepareAutomationDecision = async ({ conversation, normalizedType, text, messageId, companyId, userId, phoneNumberId, credentials, contact, publishRealtimeEvent }) => {
+  const prepareAutomationDecision = async ({ conversation, normalizedType, text, messageId, companyId, userId, phoneNumberId, credentials, publishRealtimeEvent, nexAssistAuthContext }) => {
     const base = {
       conversationId: String(conversation?._id || ''),
       companyId: String(companyId || ''),
@@ -272,6 +274,13 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     };
     if (String(normalizedType || '').toLowerCase() !== 'text' || !String(text || '').trim()) {
       return { ...base, safeFallbackReason: 'unsupported_or_empty_inbound_message' };
+    }
+    if (
+      nexAssistAuthContext?.trusted !== true ||
+      String(nexAssistAuthContext.userId || '') !== String(userId || '') ||
+      String(nexAssistAuthContext.phoneNumberId || '') !== String(phoneNumberId || '')
+    ) {
+      return { ...base, safeFallbackReason: 'webhook_authentication_context_untrusted' };
     }
 
     let state;
@@ -508,6 +517,103 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
   app.get('/webhook', handleWebhookVerification);
   app.get('/webhooks/whatsapp', handleWebhookVerification);
 
+  const getWebhookPhoneNumberIds = (body) => {
+    const ids = [];
+    for (const entry of Array.isArray(body?.entry) ? body.entry : []) {
+      for (const change of Array.isArray(entry?.changes) ? entry.changes : []) {
+        const value = change?.value || {};
+        const hasSupportedPayload = Array.isArray(value.messages) || Array.isArray(value.statuses);
+        const hasPhoneNumberId = Object.prototype.hasOwnProperty.call(value?.metadata || {}, 'phone_number_id');
+        if (!hasPhoneNumberId) {
+          if (hasSupportedPayload) return { ids: [], invalid: true };
+          continue;
+        }
+        const phoneNumberId = String(value?.metadata?.phone_number_id || '').trim();
+        if (!phoneNumberId) return { ids: [], invalid: true };
+        ids.push(phoneNumberId);
+      }
+    }
+    return { ids: [...new Set(ids)], invalid: false };
+  };
+
+  const validateClientWebhookPayload = async (req, metaAppId) => {
+    const normalizedAppId = String(metaAppId || '').trim();
+    if (!normalizedAppId) return { ok: false, reason: 'missing_meta_app_id' };
+    const metaConfig = await resolveMetaConfigByAppId(normalizedAppId);
+    const storedAppId = String(metaConfig?.metaAppId || '').trim();
+    const secret = String(metaConfig?.appSecret || '').trim();
+    const trustedPhoneNumberId = String(metaConfig?.phoneNumberId || '').trim();
+    if (!metaConfig?.userId || storedAppId !== normalizedAppId || !secret || !trustedPhoneNumberId) {
+      return { ok: false, reason: 'client_credentials_unavailable' };
+    }
+
+    const phoneIds = getWebhookPhoneNumberIds(req.body);
+    if (phoneIds.invalid || !phoneIds.ids.length || phoneIds.ids.some((id) => id !== trustedPhoneNumberId)) {
+      return { ok: false, reason: 'phone_number_client_mismatch' };
+    }
+    if (typeof resolveWhatsAppUserMappingByPhoneNumberId === 'function') {
+      const mapping = await resolveWhatsAppUserMappingByPhoneNumberId(trustedPhoneNumberId, { forceRefresh: true });
+      if (!mapping?.userId || Number(mapping.duplicateCount || 0) !== 1 || String(mapping.userId) !== String(metaConfig.userId)) {
+        return { ok: false, reason: 'ambiguous_phone_number_mapping' };
+      }
+    }
+    if (!verifyMetaSignature(req, secret)) return { ok: false, reason: 'invalid_signature' };
+    return {
+      ok: true,
+      source: 'client_meta_app',
+      metaConfig,
+      nexAssistAuthContext: {
+        trusted: true,
+        source: 'client_meta_app',
+        userId: String(metaConfig.userId),
+        phoneNumberId: trustedPhoneNumberId,
+        metaAppId: normalizedAppId
+      }
+    };
+  };
+
+  const handleClientWebhookVerification = async (req, res) => {
+    const metaAppId = String(req.params.metaAppId || '').trim();
+    try {
+      const metaConfig = await resolveMetaConfigByAppId(metaAppId);
+      if (!metaConfig?.userId || String(metaConfig.metaAppId || '').trim() !== metaAppId || !String(metaConfig.appSecret || '').trim()) {
+        return res.sendStatus(403);
+      }
+      return handleWebhookVerification(req, res);
+    } catch (_error) {
+      return res.sendStatus(403);
+    }
+  };
+
+  app.get('/webhooks/whatsapp/:metaAppId', handleClientWebhookVerification);
+
+  app.post('/webhooks/whatsapp/:metaAppId', async (req, res) => {
+    const metaAppId = String(req.params.metaAppId || '').trim();
+    logWebhookArrival(req, `/webhooks/whatsapp/${metaAppId || ':metaAppId'}`);
+    try {
+      const validation = await validateClientWebhookPayload(req, metaAppId);
+      if (!validation.ok) {
+        console.warn('[WhatsAppWebhook] Client route rejected', {
+          reason: validation.reason,
+          signaturePresent: Boolean(req.headers?.['x-hub-signature-256']),
+          rawBodyAvailable: Boolean(req.rawBody)
+        });
+        return res.sendStatus(401);
+      }
+
+      res.sendStatus(200);
+      dispatchWebhookPayload(req.body, validation.nexAssistAuthContext).catch((error) => {
+        console.error('Webhook error (async):', error);
+      });
+      return undefined;
+    } catch (error) {
+      console.warn('[WhatsAppWebhook] Client route credential validation failed', {
+        reason: error?.message || 'credential lookup failed'
+      });
+      return res.sendStatus(401);
+    }
+  });
+
   const resolveWebhookAppSecret = async (req) => {
     const fallbackSecret = process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || '';
     const entries = Array.isArray(req.body?.entry) ? req.body.entry : [];
@@ -522,7 +628,27 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
           if (!userId) continue;
           const metaConfig = await resolveMetaConfig({ userId });
           const appSecret = String(metaConfig?.appSecret || '').trim();
-          if (appSecret) return { secret: appSecret, source: 'super_admin' };
+          if (appSecret) {
+            let trustedForNexaAssist = true;
+            if (typeof resolveWhatsAppUserMappingByPhoneNumberId === 'function') {
+              const mapping = await resolveWhatsAppUserMappingByPhoneNumberId(phoneNumberId, { forceRefresh: true });
+              trustedForNexaAssist = Boolean(
+                mapping?.userId &&
+                Number(mapping.duplicateCount || 0) === 1 &&
+                String(mapping.userId) === String(userId)
+              );
+            }
+            return {
+              secret: appSecret,
+              source: 'super_admin',
+              nexAssistAuthContext: {
+                trusted: trustedForNexaAssist,
+                source: 'super_admin',
+                userId: String(userId),
+                phoneNumberId
+              }
+            };
+          }
         } catch (error) {
           console.warn('[WhatsAppWebhook] Could not load Meta App Secret from Super Admin', {
             phoneNumberId,
@@ -534,7 +660,11 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
 
     return {
       secret: String(fallbackSecret).trim(),
-      source: fallbackSecret ? 'backend_environment' : 'missing'
+      source: fallbackSecret ? 'backend_environment' : 'missing',
+      nexAssistAuthContext: {
+        trusted: false,
+        source: fallbackSecret ? 'backend_environment' : 'missing'
+      }
     };
   };
 
@@ -910,7 +1040,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     };
   };
 
-  const handleIncomingMessage = async (messageData, value, userId, companyId, phoneNumberId, credentials) => {
+  const handleIncomingMessage = async (messageData, value, userId, companyId, phoneNumberId, credentials, nexAssistAuthContext = null) => {
     let inboundClaim = null;
     const claimIdentity = {
       companyId,
@@ -1533,6 +1663,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         userId,
         phoneNumberId,
         credentials,
+        nexAssistAuthContext,
         contact,
         publishRealtimeEvent: (payload) => Promise.allSettled(
           [...eventRecipients].map((recipientUserId) => emitRealtimeEvent(recipientUserId, payload))
@@ -1987,7 +2118,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     }
   };
 
-  const processWebhookPayload = async (data) => {
+  const processWebhookPayload = async (data, authContext = null) => {
     if (data.object !== 'whatsapp_business_account') {
       console.warn('[WhatsAppWebhook] Ignored unexpected webhook object', {
         object: String(data?.object || '')
@@ -2033,7 +2164,15 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         for (const messageData of messageList) {
           if (messageData && userId && companyId) {
             try {
-              await handleIncomingMessage(messageData, value, userId, companyId, trustedPhoneNumberId, credentials);
+              await handleIncomingMessage(
+                messageData,
+                value,
+                userId,
+                companyId,
+                trustedPhoneNumberId,
+                credentials,
+                authContext
+              );
               console.info('[WhatsAppWebhook] Inbound message processed', {
                 messageId: String(messageData.id || ''),
                 userId: String(userId),
@@ -2056,8 +2195,8 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     }
   };
 
-  const dispatchWebhookPayload = (data) =>
-    (processWebhookPayloadOverride || processWebhookPayload)(data);
+  const dispatchWebhookPayload = (data, authContext = null) =>
+    (processWebhookPayloadOverride || processWebhookPayload)(data, authContext);
 
   const logWebhookArrival = (req, path) => {
     console.info('[WhatsAppWebhook] POST received', {
@@ -2071,7 +2210,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
 
   app.post('/webhooks/whatsapp', async (req, res) => {
     logWebhookArrival(req, '/webhooks/whatsapp');
-    const { secret, source } = await resolveWebhookAppSecret(req);
+    const { secret, source, nexAssistAuthContext } = await resolveWebhookAppSecret(req);
     if (!verifyMetaSignature(req, secret)) {
       console.warn('[WhatsAppWebhook] POST rejected: invalid Meta signature', {
         signaturePresent: Boolean(req.headers['x-hub-signature-256']),
@@ -2087,7 +2226,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     // Acknowledge immediately so Meta retries are avoided on slow downstream processing.
     res.sendStatus(200);
 
-    dispatchWebhookPayload(req.body).catch((error) => {
+    dispatchWebhookPayload(req.body, nexAssistAuthContext).catch((error) => {
       console.error('Webhook error (async):', error);
     });
   });
@@ -2097,7 +2236,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     // Keep this compatibility endpoint, but apply the same signature
     // validation as the canonical endpoint before reading or processing data.
     try {
-      const { secret, source } = await resolveWebhookAppSecret(req);
+      const { secret, source, nexAssistAuthContext } = await resolveWebhookAppSecret(req);
       if (!verifyMetaSignature(req, secret)) {
         console.warn('[WhatsAppWebhook] Compatibility POST rejected: invalid Meta signature', {
           signaturePresent: Boolean(req.headers?.['x-hub-signature-256']),
@@ -2118,7 +2257,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
       // Acknowledge immediately to keep webhook sender latency low.
       res.sendStatus(200);
 
-      dispatchWebhookPayload(data).catch((error) => {
+      dispatchWebhookPayload(data, nexAssistAuthContext).catch((error) => {
         console.error('Webhook error (async):', error);
       });
       return undefined;

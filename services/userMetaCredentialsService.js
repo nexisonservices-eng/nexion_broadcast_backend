@@ -16,6 +16,9 @@ const ADMIN_USER_CREDENTIALS_ENDPOINT =
 const ADMIN_USER_CREDENTIALS_BY_ID_ENDPOINT =
   process.env.ADMIN_USER_CREDENTIALS_BY_ID_ENDPOINT || '/internal/user/credentials';
 
+const ADMIN_USER_CREDENTIALS_BY_META_APP_ID_ENDPOINT =
+  process.env.ADMIN_USER_CREDENTIALS_BY_META_APP_ID_ENDPOINT || '/internal/user/credentials/by-meta-app-id';
+
 const ADMIN_INTERNAL_API_KEY = [
   process.env.ADMIN_INTERNAL_API_KEY,
   process.env.INTERNAL_API_KEY,
@@ -130,8 +133,45 @@ const getMetaConfigByUserId = async (userId, { throwOnError = false } = {}) => {
   return null;
 };
 
+const getMetaConfigByAppId = async (metaAppId, { throwOnError = false } = {}) => {
+  const normalizedAppId = String(metaAppId || '').trim();
+  if (!normalizedAppId) return null;
+
+  for (const baseUrl of ADMIN_API_BASE_URLS) {
+    try {
+      const headers = {};
+      if (ADMIN_INTERNAL_API_KEY) headers['x-internal-api-key'] = ADMIN_INTERNAL_API_KEY;
+      const response = await axios.get(
+        `${baseUrl}${ADMIN_USER_CREDENTIALS_BY_META_APP_ID_ENDPOINT}/${encodeURIComponent(normalizedAppId)}`,
+        { headers, timeout: 10000 }
+      );
+      const data = response.data?.data;
+      if (!data) return null;
+      const config = normalizeMetaConfig(data);
+      if (!config) return null;
+      return {
+        ...config,
+        metaAppId: String(data.metaAppId || data.metaappid || '').trim(),
+        phoneNumberId: String(data.whatsappId || data.whatsappid || '').trim(),
+        userId: String(data.userId || '').trim(),
+        companyId: String(data.companyId || '').trim()
+      };
+    } catch (error) {
+      if ([401, 403].includes(error?.response?.status)) throw error;
+    }
+  }
+
+  if (throwOnError) {
+    const error = new Error('Unable to load Meta credentials for the requested App ID.');
+    error.status = 503;
+    throw error;
+  }
+  return null;
+};
+
 module.exports = {
   getMetaConfigForUser,
   getMetaConfigByUserId,
+  getMetaConfigByAppId,
   getAdminBackendConfig
 };

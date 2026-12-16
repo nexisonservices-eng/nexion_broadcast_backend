@@ -47,9 +47,11 @@ const whatsappConfig = require('./config/whatsapp');
 const { validateMetaAdsEnv } = require('./config/metaAdsConfig');
 const {
   resolveUserIdByPhoneNumberId,
+  resolveWhatsAppUserMappingByPhoneNumberId,
   getWhatsAppCredentialsForUser,
   getWhatsAppCredentialsByUserId
 } = require('./services/userWhatsAppCredentialsService');
+const { getMetaConfigByAppId } = require('./services/userMetaCredentialsService');
 const {
   getLeadScoringSettings,
   updateLeadScoringSettings,
@@ -478,7 +480,9 @@ registerWhatsAppWebhookRoutes(app, {
   whatsappConfig,
   ENABLE_DEBUG_LOGS,
   resolveUserIdByPhoneNumberId,
+  resolveWhatsAppUserMappingByPhoneNumberId,
   getWhatsAppCredentialsByUserId,
+  resolveMetaConfigByAppId: getMetaConfigByAppId,
   getLeadScoringSettings,
   applyIncomingMessageScore,
   applyReadScoreForMessage,
