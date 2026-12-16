@@ -58,6 +58,22 @@ const isWhatsAppStatusDebugEnabled = () =>
 
 const META_SIGNATURE_PREFIX = 'sha256=';
 
+const safeAutomationErrorMetadata = (error) => ({
+  errorName: String(error?.name || 'Error').slice(0, 80),
+  ...(String(error?.code || '').trim()
+    ? { errorCode: String(error.code).replace(/[^a-zA-Z0-9_.:-]/g, '').slice(0, 120) }
+    : {})
+});
+
+const logNexaAssistAutomationError = ({ stage, error, inboundMessageId, companyId }) => {
+  console.error('[NexaAssist] automation stage failed', {
+    stage,
+    inboundMessageId: String(inboundMessageId || ''),
+    companyId: String(companyId || ''),
+    ...safeAutomationErrorMetadata(error)
+  });
+};
+
 const verifyMetaSignature = (req, secret) => {
   const signature = req?.headers?.['x-hub-signature-256'];
   const rawBody = req?.rawBody;
@@ -258,7 +274,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
     ? deps.processWebhookPayload
     : null;
 
-  const prepareAutomationDecision = async ({ conversation, normalizedType, text, messageId, companyId, userId, phoneNumberId, credentials, publishRealtimeEvent, nexAssistAuthContext }) => {
+  const prepareAutomationDecision = async ({ conversation, normalizedType, text, messageId, companyId, userId, phoneNumberId, credentials, contact, publishRealtimeEvent, nexAssistAuthContext }) => {
     const base = {
       conversationId: String(conversation?._id || ''),
       companyId: String(companyId || ''),
@@ -350,9 +366,17 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         });
       } catch (error) {
         // Realtime presentation must never change automation delivery behavior.
-        console.error('[NexaAssist] Failed to publish typing lifecycle event', error?.message || error);
+        logNexaAssistAutomationError({
+          stage: 'finalization',
+          error,
+          inboundMessageId: messageId,
+          companyId
+        });
       }
     };
+    let stage = 'lease';
+    let retrievalFailed = false;
+    let grounded = false;
     try {
       const validBeforeRetrieval = await automationLeaseService.validateAutomationLease({
         conversationId: conversation._id,
@@ -367,17 +391,23 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
 
       let retrieved;
       let fallbackReason = '';
-      let retrievalFailed = false;
       try {
+        stage = 'retrieval';
         retrieved = await knowledgeAdapter.retrieve({
           companyId,
           userId,
           phoneNumberId,
           question: text
         });
-      } catch (_retrievalError) {
+      } catch (retrievalError) {
         retrievalFailed = true;
         fallbackReason = 'knowledge_service_unavailable';
+        logNexaAssistAutomationError({
+          stage: 'retrieval',
+          error: retrievalError,
+          inboundMessageId: messageId,
+          companyId
+        });
         console.warn('[NexaAssist] Knowledge retrieval failed; using customer fallback', {
           companyId: String(companyId || ''),
           conversationId: String(conversation?._id || ''),
@@ -385,6 +415,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
           reason: fallbackReason
         });
       }
+      stage = 'lease';
       const validAfterRetrieval = await automationLeaseService.validateAutomationLease({
         conversationId: conversation._id,
         companyId,
@@ -396,9 +427,10 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         return { ...result, eligible: false, retrievalStatus: 'skipped', safeFallbackReason: 'automation_generation_changed' };
       }
 
+      stage = 'retrieval';
       const evidence = Array.isArray(retrieved?.evidence) ? retrieved.evidence : [];
       const answer = String(retrieved?.answer || '').trim();
-      const grounded = String(retrieved?.status || '').toLowerCase() === 'answered' && answer && evidence.length > 0;
+      grounded = String(retrieved?.status || '').toLowerCase() === 'answered' && answer && evidence.length > 0;
       if (!grounded && !fallbackReason) {
         fallbackReason = String(retrieved?.reason || 'insufficient_grounded_knowledge').trim() || 'insufficient_grounded_knowledge';
         console.info('[NexaAssist] Grounded answer unavailable; using customer fallback', {
@@ -410,6 +442,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
       }
       let execution = null;
       if (automationExecutor && (grounded || fallbackReason)) {
+        stage = 'executor';
         execution = await automationExecutor.execute({
           companyId,
           userId,
@@ -460,6 +493,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
           });
         }
       }
+      stage = 'finalization';
       const executionStatus = String(execution?.status || '').toLowerCase();
       typingTerminalStatus = ['failed', 'ambiguous'].includes(executionStatus)
         ? 'failed'
@@ -474,9 +508,38 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         fallbackUsed: !grounded && Boolean(fallbackReason),
         execution
       };
-    } catch (_error) {
+    } catch (error) {
       typingTerminalStatus = 'failed';
-      return { ...result, eligible: false, retrievalStatus: 'unavailable', safeFallbackReason: 'knowledge_service_unavailable' };
+      logNexaAssistAutomationError({
+        stage,
+        error,
+        inboundMessageId: messageId,
+        companyId
+      });
+      if (stage === 'executor') {
+        return {
+          ...result,
+          eligible: false,
+          retrievalStatus: retrievalFailed ? 'unavailable' : grounded ? 'answered' : 'no_answer',
+          safeFallbackReason: 'executor_exception',
+          execution: { status: 'failed', reason: 'executor_exception' }
+        };
+      }
+      if (stage === 'finalization') {
+        return {
+          ...result,
+          eligible: false,
+          retrievalStatus: retrievalFailed ? 'unavailable' : grounded ? 'answered' : 'no_answer',
+          safeFallbackReason: 'finalization_exception',
+          execution: { status: 'failed', reason: 'finalization_exception' }
+        };
+      }
+      return {
+        ...result,
+        eligible: false,
+        retrievalStatus: stage === 'retrieval' ? 'unavailable' : 'skipped',
+        safeFallbackReason: stage === 'retrieval' ? 'knowledge_service_unavailable' : 'automation_lease_unavailable'
+      };
     } finally {
       if (typingStarted) {
         await publishNexaAssistTyping({ isTyping: false, status: typingTerminalStatus });
@@ -488,8 +551,13 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
           automationGeneration: lease.automationGeneration,
           leaseToken: lease.leaseToken
         });
-      } catch (_releaseError) {
-        console.error('[NexaAssist] Failed to release preparation lease');
+      } catch (releaseError) {
+        logNexaAssistAutomationError({
+          stage: 'lease',
+          error: releaseError,
+          inboundMessageId: messageId,
+          companyId
+        });
       }
     }
   };
