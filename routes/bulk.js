@@ -592,6 +592,8 @@ router.post(
         createdByEmail: req.user.email,
         createdById: req.user.id,
         createdByWorkspaceRole: req.user.normalizedRole || req.user.companyRole || req.user.role || '',
+        authHeaderSnapshot: req.headers.authorization || null,
+        credentials: req.whatsappCredentials || null,
         deliveryPolicy,
         retryPolicy,
         compliancePolicy,

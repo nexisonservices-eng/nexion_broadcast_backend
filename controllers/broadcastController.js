@@ -74,6 +74,7 @@ class BroadcastController {
         createdByWorkspaceRole:
           req.user?.normalizedRole || req.user?.companyRole || req.user?.role || "",
         authHeaderSnapshot: req.headers.authorization || null,
+        credentials: creds,
         credentialsSnapshot: creds
           ? {
               accessToken: creds.accessToken || creds.whatsappToken || null,

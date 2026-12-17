@@ -2173,7 +2173,11 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
       if (resolvedBroadcastId) {
         try {
           const synced = await broadcastService.syncBroadcastStats(resolvedBroadcastId);
-          if (!synced?.success) throw new Error('Broadcast statistics reconciliation failed');
+          if (!synced?.success) {
+            throw new Error(
+              synced?.error || 'Broadcast statistics reconciliation failed',
+            );
+          }
           if (synced?.success) syncedBroadcast = synced.data;
         } catch (syncError) {
           console.error('Error syncing broadcast stats from webhook:', syncError);
@@ -2241,7 +2245,7 @@ const registerWhatsAppWebhookRoutes = (app, deps) => {
         await saveStatusProcessingIssue(diagnosticMessage, {
           severity: 'error', code: statsSyncFailed ? 'BROADCAST_STATS_SYNC_FAILED' : 'WHATSAPP_STATUS_PROCESSING_FAILED',
           message: statsSyncFailed
-            ? 'The message status was saved, but campaign totals could not be updated. Check backend database connectivity.'
+            ? `The message status was saved, but campaign totals could not be updated: ${error?.message || 'Broadcast statistics reconciliation failed'}`
             : error instanceof TypeError && /Cannot read properties of (null|undefined) \(reading '[a-zA-Z]+'\)/.test(error.message)
             ? `Status processing failed: ${error.message}. Check backend configuration.`
             : 'WhatsApp sent a status receipt, but the backend could not finish processing it. Check backend configuration and database connectivity.',

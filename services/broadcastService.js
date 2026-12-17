@@ -19,6 +19,8 @@ const { claimBroadcastDispatch: claimDispatchRecord } = require("./broadcastDisp
 const { enqueueBroadcastInboxWrite } = require("../queues/broadcastInboxQueue");
 const {
   getWhatsAppCredentialsForUser,
+  getWhatsAppCredentialsByUserId,
+  resolveWhatsAppUserMappingByPhoneNumberId,
 } = require("./userWhatsAppCredentialsService");
 const {
   buildPhoneCandidates,
@@ -28,6 +30,8 @@ const {
   resolveAudienceRecipients,
 } = require("./broadcastAudienceResolver");
 const { buildContactSearchPlan } = require("../utils/contactSearchPlan");
+
+const broadcastStatsSyncInFlight = new Map();
 const {
   buildConversationPhoneLookupFilter,
 } = require("../utils/conversationIdentity");
@@ -1723,9 +1727,178 @@ class BroadcastService {
     };
   }
 
+  normalizeBroadcastCredentialsSnapshot(credentials = null) {
+    if (!credentials || typeof credentials !== "object") return null;
+
+    const accessToken = String(
+      credentials.accessToken || credentials.whatsappToken || "",
+    ).trim();
+    const businessAccountId = String(
+      credentials.businessAccountId || credentials.whatsappBusiness || "",
+    ).trim();
+    const phoneNumberId = String(
+      credentials.phoneNumberId || credentials.whatsappId || "",
+    ).trim();
+
+    if (!accessToken || !businessAccountId || !phoneNumberId) return null;
+
+    return {
+      accessToken,
+      businessAccountId,
+      phoneNumberId,
+      whatsappToken: accessToken,
+      whatsappBusiness: businessAccountId,
+      whatsappId: phoneNumberId,
+      twilioId: credentials.twilioId || null,
+    };
+  }
+
+  async resolveVerifiedBroadcastCredentials(broadcastData = {}) {
+    const companyId = String(broadcastData.companyId || "").trim();
+    if (!companyId) {
+      throw new Error("Broadcast company is required for WhatsApp credentials");
+    }
+
+    let credentials = broadcastData.credentials || null;
+    if (!credentials && broadcastData.credentialsSnapshot) {
+      credentials = broadcastData.credentialsSnapshot;
+    }
+
+    if (!credentials || !credentials.companyId) {
+      const fetchedCredentials = await getWhatsAppCredentialsForUser({
+        authHeader: broadcastData.authHeaderSnapshot || "",
+        userId: String(broadcastData.createdById || "").trim() || null,
+      });
+      if (fetchedCredentials) credentials = fetchedCredentials;
+    }
+
+    const snapshot = this.normalizeBroadcastCredentialsSnapshot(credentials);
+    const credentialCompanyId = String(credentials?.companyId || "").trim();
+    if (!snapshot || !credentialCompanyId || credentialCompanyId !== companyId) {
+      throw new Error("Verified WhatsApp credentials do not belong to the broadcast company");
+    }
+
+    return snapshot;
+  }
+
+  async resolveLegacyBroadcastWhatsAppIdentity(broadcast) {
+    const companyId = String(broadcast?.companyId || "").trim();
+    if (!companyId) {
+      return { success: false, error: "Broadcast company is required for stats" };
+    }
+
+    const dispatches = await BroadcastDispatch.find({
+      broadcastId: broadcast._id,
+      companyId: broadcast.companyId,
+    }).select("messageId whatsappMessageId userId").lean();
+    if (!dispatches.length) {
+      return {
+        success: false,
+        error: "Broadcast dispatch ownership evidence is unavailable for this legacy broadcast",
+      };
+    }
+    const messageIds = dispatches
+      .map((dispatch) => String(dispatch?.messageId || "").trim())
+      .filter(Boolean);
+    const whatsappMessageIds = dispatches
+      .map((dispatch) => String(dispatch?.whatsappMessageId || "").trim())
+      .filter(Boolean);
+    const dispatchOwnerIds = new Set(
+      dispatches.map((dispatch) => String(dispatch?.userId || "").trim()).filter(Boolean),
+    );
+
+    const messageFilters = [{ broadcastId: broadcast._id }];
+    if (messageIds.length) messageFilters.push({ _id: { $in: messageIds } });
+    if (whatsappMessageIds.length) {
+      messageFilters.push({ whatsappMessageId: { $in: whatsappMessageIds } });
+    }
+
+    const candidates = await Message.aggregate([
+      {
+        $match: {
+          companyId: broadcast.companyId,
+          sender: "agent",
+          phoneNumberId: { $nin: [null, ""] },
+          $or: messageFilters,
+        },
+      },
+      {
+        $group: {
+          _id: "$phoneNumberId",
+          count: { $sum: 1 },
+          latest: { $max: "$timestamp" },
+          userIds: { $addToSet: "$userId" },
+        },
+      },
+      { $sort: { count: -1, latest: -1 } },
+    ]);
+
+    const verified = [];
+    for (const candidate of candidates) {
+      const phoneNumberId = String(candidate?._id || "").trim();
+      if (!phoneNumberId) continue;
+
+      const mapping = await resolveWhatsAppUserMappingByPhoneNumberId(phoneNumberId);
+      const mappedCompanyId = String(mapping?.companyId || "").trim();
+      if (mappedCompanyId && mappedCompanyId !== companyId) continue;
+
+      const ownerUserId = String(
+        mapping?.userId ||
+          candidate?.userIds?.find(Boolean) ||
+          broadcast.createdById ||
+          "",
+      ).trim();
+      const candidateOwnerIds = (candidate?.userIds || [])
+        .map((userId) => String(userId || "").trim())
+        .filter(Boolean);
+      if (
+        dispatchOwnerIds.size > 0 &&
+        !candidateOwnerIds.some((userId) => dispatchOwnerIds.has(userId))
+      ) {
+        continue;
+      }
+      const credentials = ownerUserId
+        ? await getWhatsAppCredentialsByUserId(ownerUserId)
+        : null;
+      const credentialCompanyId = String(credentials?.companyId || "").trim();
+      const credentialPhoneNumberId = String(
+        credentials?.phoneNumberId || credentials?.whatsappId || "",
+      ).trim();
+      if (credentials && (
+        credentialCompanyId !== companyId ||
+        credentialPhoneNumberId !== phoneNumberId
+      )) continue;
+
+      verified.push({
+        phoneNumberId,
+        businessAccountId: credentials
+          ? String(
+              credentials.businessAccountId || credentials.whatsappBusiness || "",
+            ).trim()
+          : "",
+        count: Number(candidate.count || 0),
+      });
+    }
+
+    if (verified.length !== 1) {
+      return {
+        success: false,
+        error:
+          verified.length > 1
+            ? "Multiple verified WhatsApp accounts match this broadcast"
+            : "Verified WhatsApp account identity is unavailable for this legacy broadcast",
+      };
+    }
+
+    return { success: true, identity: verified[0] };
+  }
+
   async createBroadcast(broadcastData, broadcaster = null) {
     try {
       broadcastData = this.normalizeBroadcastPolicies(broadcastData || {});
+      broadcastData.credentialsSnapshot =
+        await this.resolveVerifiedBroadcastCredentials(broadcastData);
+      delete broadcastData.credentials;
       const audienceSource =
         broadcastData?.audienceSource &&
         typeof broadcastData.audienceSource === "object"
@@ -2060,6 +2233,7 @@ class BroadcastService {
         createdByEmail,
         createdByWorkspaceRole,
         authHeaderSnapshot: "",
+        credentials,
         credentialsSnapshot: credentials
           ? {
               accessToken: credentials.accessToken || credentials.whatsappToken || null,
@@ -2179,6 +2353,7 @@ class BroadcastService {
         createdByEmail,
         createdByWorkspaceRole,
         authHeaderSnapshot: "",
+        credentials,
         credentialsSnapshot: credentials
           ? {
               accessToken: credentials.accessToken || credentials.whatsappToken || null,
@@ -5162,8 +5337,30 @@ class BroadcastService {
     }
   }
 
-  // Sync broadcast stats from actual messages in team inbox
+  // Serialize local retries and use a conditional write in the worker below so
+  // an older reconciliation cannot overwrite a newer one.
   async syncBroadcastStats(broadcastId, broadcaster = null) {
+    const normalizedBroadcastId = String(broadcastId || "").trim();
+    if (!normalizedBroadcastId) {
+      return { success: false, error: "Broadcast id is required" };
+    }
+
+    const running = broadcastStatsSyncInFlight.get(normalizedBroadcastId);
+    if (running) return running;
+
+    const promise = this._syncBroadcastStats(normalizedBroadcastId, broadcaster);
+    broadcastStatsSyncInFlight.set(normalizedBroadcastId, promise);
+    try {
+      return await promise;
+    } finally {
+      if (broadcastStatsSyncInFlight.get(normalizedBroadcastId) === promise) {
+        broadcastStatsSyncInFlight.delete(normalizedBroadcastId);
+      }
+    }
+  }
+
+  // Sync broadcast stats from actual messages in team inbox
+  async _syncBroadcastStats(broadcastId, broadcaster = null) {
     try {
       const normalizedBroadcastId = String(broadcastId || "").trim();
       if (!normalizedBroadcastId) {
@@ -5175,17 +5372,28 @@ class BroadcastService {
         return { success: false, error: "Broadcast not found" };
       }
 
-      const trustedBroadcastPhoneNumberId = String(
+      let trustedBroadcastPhoneNumberId = String(
         broadcast.credentialsSnapshot?.phoneNumberId ||
           broadcast.credentialsSnapshot?.whatsappId ||
           "",
       ).trim();
-      if (!broadcast.companyId || !trustedBroadcastPhoneNumberId) {
+      if (!broadcast.companyId) {
         return {
           success: false,
-          error: "Trusted broadcast account identity is unavailable for stats",
+          error: "Broadcast company is required for stats",
         };
       }
+
+      if (!trustedBroadcastPhoneNumberId) {
+        const legacyIdentity =
+          await this.resolveLegacyBroadcastWhatsAppIdentity(broadcast);
+        if (!legacyIdentity.success) return legacyIdentity;
+        trustedBroadcastPhoneNumberId = legacyIdentity.identity.phoneNumberId;
+      }
+
+      const sourceUpdatedAt = broadcast.updatedAt
+        ? new Date(broadcast.updatedAt)
+        : null;
 
       const startTime = new Date(broadcast.startedAt || broadcast.createdAt);
       const endTime = new Date();
@@ -5492,11 +5700,16 @@ class BroadcastService {
         normalizeStatNumber(currentStats.failed) !== normalizeStatNumber(stats.failed) ||
         normalizeStatNumber(currentStats.replied) !== normalizeStatNumber(stats.replied);
       const statusChanged = currentStatus !== resolvedFinalStatus;
+      const hasProcessingIssue = Boolean(broadcast.statusProcessingIssue);
       let updatedBroadcast = null;
 
-      if (hasChanges || statusChanged) {
-        updatedBroadcast = await Broadcast.findByIdAndUpdate(
-          normalizedBroadcastId,
+      if (hasChanges || statusChanged || hasProcessingIssue) {
+        const updateFilter = { _id: normalizedBroadcastId };
+        if (sourceUpdatedAt && !Number.isNaN(sourceUpdatedAt.getTime())) {
+          updateFilter.updatedAt = sourceUpdatedAt;
+        }
+        updatedBroadcast = await Broadcast.findOneAndUpdate(
+          updateFilter,
           {
             $set: {
               "stats.sent": stats.sent,
@@ -5505,6 +5718,7 @@ class BroadcastService {
               "stats.failed": stats.failed,
               "stats.replied": stats.replied,
               status: resolvedFinalStatus,
+              statusProcessingIssue: null,
               updatedAt: new Date(),
             },
           },
@@ -5515,12 +5729,17 @@ class BroadcastService {
           updatedBroadcast = await Broadcast.findById(normalizedBroadcastId);
         }
         console.log("Updated broadcast stats:", updatedBroadcast?.stats || {});
-        const repliedPercentage = updatedBroadcast.repliedPercentage;
+        if (!updatedBroadcast) {
+          console.log(
+            `Skipped stale stats update for broadcast ${normalizedBroadcastId}`,
+          );
+        }
+        const repliedPercentage = updatedBroadcast?.repliedPercentage;
         const repliedPercentageOfTotal =
-          updatedBroadcast.repliedPercentageOfTotal;
-        const readPercentage = updatedBroadcast.readPercentage;
-        const readPercentageOfTotal = updatedBroadcast.readPercentageOfTotal;
-        const deliveryRate = updatedBroadcast.deliveryRate;
+          updatedBroadcast?.repliedPercentageOfTotal;
+        const readPercentage = updatedBroadcast?.readPercentage;
+        const readPercentageOfTotal = updatedBroadcast?.readPercentageOfTotal;
+        const deliveryRate = updatedBroadcast?.deliveryRate;
 
         console.log(`📊 Updated stats for broadcast ${broadcast.name}:`, stats);
         console.log(
@@ -5559,8 +5778,18 @@ class BroadcastService {
         },
       };
     } catch (error) {
-      console.error("Error syncing broadcast stats:", error);
-      return { success: false, error: error.message };
+      console.error("Error syncing broadcast stats:", {
+        broadcastId: String(broadcastId || ""),
+        error: error?.stack || error?.message || String(error),
+      });
+      return {
+        success: false,
+        error: error?.message || "Broadcast statistics reconciliation failed",
+        diagnostics: {
+          broadcastId: String(broadcastId || ""),
+          name: error?.name || "Error",
+        },
+      };
     }
   }
 
