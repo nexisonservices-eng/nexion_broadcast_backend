@@ -372,6 +372,27 @@ const campaignSchema = new mongoose.Schema({
         trim: true,
         default: ''
     },
+    // Synchronization state is independent from the local campaign lifecycle.
+    // This preserves historical reporting when the Meta object is deleted or
+    // becomes unavailable without rewriting the campaign's local status.
+    metaSyncState: {
+        type: String,
+        enum: ['verified', 'unverified', 'deleted'],
+        default: 'unverified'
+    },
+    metaDeletedAt: {
+        type: Date,
+        default: null
+    },
+    metaLastKnownStatus: {
+        type: String,
+        trim: true,
+        default: ''
+    },
+    metaLastKnownStatusAt: {
+        type: Date,
+        default: null
+    },
     metaCreativeId: {
         type: String,
         sparse: true

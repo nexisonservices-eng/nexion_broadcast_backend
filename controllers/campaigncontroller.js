@@ -1029,11 +1029,26 @@ exports.getCampaigns = async (req, res) => {
 const classifyMetaDeliveryRefreshError = (error) => {
     const status = Number(error?.status || error?.response?.status || 0);
     if (status === 429 || error?.metaRateLimited) return 'rate_limited';
+    if (error?.metaAccountAccessError) return 'account_access_error';
     if (status === 401 || status === 403) return 'authorization_error';
-    if (status === 404) return 'not_found';
+    if (status === 404) return 'missing_object';
     if (status >= 500) return 'provider_error';
     if (error?.response) return 'request_rejected';
     return 'connection_error';
+};
+
+const getSafeMetaRefreshDiagnostics = (error) => {
+    const metaError = error?.response?.data?.error || error?.details?.metaError || error?.metaError || {};
+    const status = Number(error?.status || error?.response?.status || 0);
+    return {
+        httpStatus: status || null,
+        metaErrorCode: Number.isFinite(Number(metaError?.code)) ? Number(metaError.code) : null,
+        metaErrorSubcode: Number.isFinite(Number(metaError?.error_subcode || metaError?.errorSubcode))
+            ? Number(metaError.error_subcode || metaError.errorSubcode)
+            : null,
+        metaErrorMessage: String(metaError?.message || error?.message || '').trim() || null,
+        fbtraceId: String(metaError?.fbtrace_id || metaError?.fbtraceId || '').trim() || null
+    };
 };
 
 exports.refreshMetaDeliveryStatus = async (req, res) => {
@@ -1094,12 +1109,21 @@ exports.refreshMetaDeliveryStatus = async (req, res) => {
         try {
             const result = await metaAdsService.fetchMetaDeliverySnapshot({
                 userId: req.user.id,
-                campaignId: metaCampaignId
+                campaignId: metaCampaignId,
+                adAccountId: campaign.adAccountId
             });
             const previous = campaign.metaDeliverySnapshot || {};
+            const previousSyncedAt = campaign.metaDeliveryStatusSyncedAt || null;
+            const previousCampaignStatus = String(
+                previous?.campaign?.effective_status || previous?.campaign?.status || campaign.metaStatus || ''
+            ).trim().toUpperCase();
             const partialErrors = Array.isArray(result.partialErrors) ? result.partialErrors : [];
             const adSetsFailed = partialErrors.some((item) => String(item.entity || '').startsWith('adset'));
             const adsFailed = partialErrors.some((item) => String(item.entity || '').startsWith('ads'));
+            const refreshedStatus = String(
+                result.campaign.effective_status || result.campaign.status || ''
+            ).trim().toUpperCase();
+            const isDeleted = refreshedStatus === 'DELETED';
             campaign.metaDeliverySnapshot = {
                 campaign: result.campaign,
                 adSets: adSetsFailed ? (previous.adSets || []) : (result.adSets || []),
@@ -1110,7 +1134,13 @@ exports.refreshMetaDeliveryStatus = async (req, res) => {
             campaign.metaDeliveryStatusAttemptedAt = now;
             campaign.metaDeliveryStatusStale = partialErrors.length > 0;
             campaign.metaDeliveryStatusError = partialErrors.length ? 'partial_sync' : '';
-            campaign.metaStatus = String(result.campaign.effective_status || result.campaign.status || '').toUpperCase();
+            campaign.metaSyncState = isDeleted ? 'deleted' : (partialErrors.length ? 'unverified' : 'verified');
+            campaign.metaDeletedAt = isDeleted ? (campaign.metaDeletedAt || now) : null;
+            if (isDeleted && previousCampaignStatus && previousCampaignStatus !== 'DELETED') {
+                campaign.metaLastKnownStatus = previousCampaignStatus;
+                campaign.metaLastKnownStatusAt = previousSyncedAt || now;
+            }
+            campaign.metaStatus = refreshedStatus;
             if (result.adSets?.[0]) {
                 campaign.metaAdSetStatus = String(result.adSets[0].effective_status || result.adSets[0].status || '').toUpperCase();
             }
@@ -1136,6 +1166,7 @@ exports.refreshMetaDeliveryStatus = async (req, res) => {
             campaign.metaDeliveryStatusAttemptedAt = now;
             campaign.metaDeliveryStatusStale = true;
             campaign.metaDeliveryStatusError = category;
+            campaign.metaSyncState = 'unverified';
             try {
                 await campaign.save();
             } catch (saveError) {
@@ -1143,18 +1174,27 @@ exports.refreshMetaDeliveryStatus = async (req, res) => {
             }
             console.warn('[campaign-meta-status] refresh failed', JSON.stringify({
                 campaignId: String(campaign._id),
-                category
+                category,
+                ...getSafeMetaRefreshDiagnostics(refreshError)
             }));
-            const status = category === 'rate_limited' ? 429 : category === 'authorization_error' ? 403 : category === 'not_found' ? 404 : 502;
+            const status = category === 'rate_limited' ? 429 :
+                category === 'authorization_error' || category === 'account_access_error' ? 403 :
+                    category === 'missing_object' ? 404 : 502;
+            const message = category === 'account_access_error'
+                ? 'The original Meta ad account is not accessible with the current Meta connection.'
+                : category === 'missing_object'
+                    ? 'The Meta campaign could not be found or is unavailable. Deletion was not confirmed.'
+                    : 'Meta status could not be refreshed. Showing the last confirmed status.';
             return res.status(status).json({
                 success: false,
-                message: 'Meta status could not be refreshed. Showing the last confirmed status.',
+                message,
                 data: {
                     publicationStatus: campaign.lifecycleStatus || campaign.status,
                     snapshot: campaign.metaDeliverySnapshot || null,
                     syncedAt: campaign.metaDeliveryStatusSyncedAt || null,
                     stale: true,
-                    errorCategory: category
+                    errorCategory: category,
+                    diagnostics: getSafeMetaRefreshDiagnostics(refreshError)
                 }
             });
         }

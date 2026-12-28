@@ -864,7 +864,14 @@ const graphRequest = async ({
           status: error?.response?.status || null,
           responseType: Array.isArray(error?.response?.data) ? 'array' : typeof error?.response?.data,
           metaErrorCode: errorInfo.code || null,
-          metaErrorSubcode: errorInfo.errorSubcode || null
+          metaErrorSubcode: errorInfo.errorSubcode || null,
+          metaErrorMessage: String(error?.response?.data?.error?.message || error?.message || '').trim() || null,
+          fbtraceId: String(error?.response?.data?.error?.fbtrace_id || '').trim() || null,
+          errorCategory: error?.metaRateLimited ? 'rate_limited' :
+            Number(error?.response?.status || 0) === 401 || Number(error?.response?.status || 0) === 403 ? 'authorization_error' :
+            Number(error?.response?.status || 0) === 404 ? 'not_found' :
+            Number(error?.response?.status || 0) >= 500 ? 'provider_error' :
+            error?.response ? 'request_rejected' : 'connection_error'
         })
       );
 
@@ -1419,7 +1426,7 @@ const deleteMetaCampaignInAdsManager = async ({ campaignId, accessToken, apiVers
   }
 };
 
-const ensureConnectedMetaUser = async (userId, stage = 'Meta access') => {
+const ensureConnectedMetaUser = async (userId, stage = 'Meta access', { adAccountId = '' } = {}) => {
   const accessContext = await getAccessContextForUser(userId);
 
   if (shouldUseMockMode()) {
@@ -1433,6 +1440,31 @@ const ensureConnectedMetaUser = async (userId, stage = 'Meta access') => {
       { userId: userId || '', authSource: accessContext?.source || 'none' },
       400
     );
+  }
+
+  const requestedAdAccountId = toCanonicalAdAccountId(adAccountId);
+  if (requestedAdAccountId) {
+    try {
+      await graphRequest({
+        path: buildAdAccountPath(requestedAdAccountId),
+        params: { fields: 'id' },
+        accessToken: accessContext.accessToken,
+        apiVersion: accessContext.apiVersion
+      });
+    } catch (error) {
+      const metaError = normalizeMetaApiError(error);
+      const accountAccessError = buildStageErrorWithDetails(
+        stage,
+        `The saved Meta ad account ${requestedAdAccountId} is not accessible with the current Meta connection.`,
+        {
+          adAccountId: requestedAdAccountId,
+          metaError
+        },
+        Number(error?.response?.status || error?.status || 403)
+      );
+      accountAccessError.metaAccountAccessError = true;
+      throw accountAccessError;
+    }
   }
 
   return accessContext;
@@ -4779,7 +4811,7 @@ const updateMetaCampaignFromCrud = async ({ userId, campaignId, name, status }) 
   }
 };
 
-const fetchMetaDeliverySnapshot = async ({ userId, campaignId } = {}) => {
+const fetchMetaDeliverySnapshot = async ({ userId, campaignId, adAccountId } = {}) => {
   const resolvedCampaignId = String(campaignId || '').trim();
   if (!resolvedCampaignId || /^[a-f\d]{24}$/i.test(resolvedCampaignId)) {
     throw buildStageErrorWithDetails(
@@ -4798,7 +4830,7 @@ const fetchMetaDeliverySnapshot = async ({ userId, campaignId } = {}) => {
     );
   }
 
-  const accessContext = await ensureConnectedMetaUser(userId, 'Campaign status refresh');
+  const accessContext = await ensureConnectedMetaUser(userId, 'Campaign status refresh', { adAccountId });
   const apiVersion = String(getEnvConfig().apiVersion || 'v23.0').trim();
   const request = (path, fields, limit) => graphRequest({
     path,
